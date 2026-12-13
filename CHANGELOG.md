@@ -1,0 +1,17 @@
+# Changelog
+
+## 1.0.0 — 2026-12-13
+
+Initial public Lite version.
+
+- Daily Pages rebuild at 06:05 Europe/Paris, with conditional recovery at 12:05.
+- Deployment status checks at 06:20 and 12:20.
+- D1-backed attempt tracking, duplicate prevention and email deduplication.
+- Success, failure and uncertainty notifications through Email Sending.
+- Read-only authenticated diagnostic, dry-run mode and email test.
+- Portable project and email configuration; no site-specific credentials or notification URLs.
+- SQL schema, optional read-only PowerShell quota inventory and 26 passing local regression tests.
+
+The public edition is an adaptation of the original Lite Worker validated in production on 13 December 2026. Its tests use simulated services; the portable edition has not been independently deployed to Cloudflare. Quota inventory is an estimate, not the authoritative Cloudflare usage counter.
+
+Earlier experimental versions are not distributed. Calendar analysis, individual article verification, GitHub API calls and automatic quota auditing were intentionally removed to simplify the architecture.

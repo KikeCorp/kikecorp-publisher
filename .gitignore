@@ -1,0 +1,17 @@
+.env
+.env.*
+.dev.vars
+.dev.vars.*
+*.local.json
+*.local.ps1
+*.secrets.json
+*.log
+*.sqlite
+*.sqlite-*
+*.db
+*.db-*
+node_modules/
+.wrangler/
+credentials/
+secrets/
+logs/
