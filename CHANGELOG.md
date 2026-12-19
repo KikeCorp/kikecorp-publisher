@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.1 — Unreleased
+
+- Expand the read-only diagnostic decisions to report unresolved attempts, production success, exhausted attempts and administrative closure. Clients matching decision strings should review the README before upgrading.
+- Run the SQLite fixtures against the shipped `schema.sql` and add ten diagnostic regression cases (36 total).
+- Document the upgrade, diagnostic examples and recovery steps. Show the current main-branch test result in the README.
+- No changes to the scheduler, deployment submission, D1 schema or notification logic.
+
 ## 1.0.0 — 2026-12-13
 
 Initial public Lite version.

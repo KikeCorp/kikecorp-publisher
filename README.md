@@ -1,14 +1,31 @@
 # KikeCorp Publisher — Lite
 
-[![Version](https://img.shields.io/badge/version-1.0.0-blue)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-1.0.1-blue)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
-[![Tests](https://img.shields.io/badge/local%20tests-26%20passed-green)](test-lite.mjs)
+[![Worker tests](https://github.com/KikeCorp/kikecorp-publisher/actions/workflows/worker-tests.yml/badge.svg?branch=main)](https://github.com/KikeCorp/kikecorp-publisher/actions/workflows/worker-tests.yml)
 
 A small Cloudflare Worker that schedules daily Cloudflare Pages rebuilds. Hugo decides which articles are eligible for publication. The Worker tracks the deployment and sends a success, failure or uncertainty email to an administrator.
 
 ## Status
 
-This distribution is a portable adaptation of the KikeCorp Publisher 1.0.0 Lite Worker deployed on 12 December 2026. Project name and sender/recipient are now configuration variables rather than hard-coded values. Site-specific notification links have been removed. The production Worker itself has not been changed. The portable adaptation has passed 26 local tests using SQLite and simulated services; it has not been deployed to Cloudflare. The original implementation completed its first real deployment on 13 December 2026, with 5 ms CPU for submission and 6 ms for follow-up. Those measurements apply to the original, not this adaptation.
+This distribution is a portable adaptation of the KikeCorp Publisher 1.0.0 Lite Worker deployed on 12 December 2026. Project name and sender/recipient are now configuration variables rather than hard-coded values. Site-specific notification links have been removed. The production Worker itself has not been changed. The portable 1.0.1 adaptation has passed 36 local tests using SQLite and simulated services; it has not been deployed to Cloudflare. The original implementation completed its first real deployment on 13 December 2026, with 5 ms CPU for submission and 6 ms for follow-up. Those measurements apply to the original, not this adaptation.
+
+## How it works
+
+```mermaid
+flowchart TD
+    Cron["Cron · Europe/Paris slots"] --> Worker["Publisher Lite"]
+    Worker --> Check{"D1 and Pages checks"}
+    Check -->|Eligible| Hook["Production Deploy Hook"]
+    Hook --> Build["Pages builds Hugo"]
+    Check -->|Tracked ID| Follow["Read deployment status"]
+    Build --> Follow
+    Follow --> DB["Record outcome in D1"]
+    DB --> Email["Notify administrator"]
+    Check -->|Unresolved| Wait["Hold new requests"]
+```
+
+[Read the original KikeCorp implementation notes (French)](https://kikecorp.eu/posts/hugo-cloudflare-workers-publication-automatique/). The public Worker operates independently of the editorial dashboard.
 
 ## Requirements
 
@@ -59,7 +76,7 @@ Eight invocations per day; four useful local-time slots. The remaining four retu
 node test-lite.mjs
 ```
 
-Expected: `26 Lite tests passed`. SQLite may print an experimental feature warning. Tests make no real network calls or send emails.
+Expected: `36 Lite tests passed`. SQLite may print an experimental feature warning. Tests make no real network calls or send emails.
 
 From PowerShell (set `$WorkerURL` to your own endpoint and `$DiagnosticToken` securely in the session):
 
@@ -70,9 +87,58 @@ $Result = Invoke-RestMethod -Uri "$WorkerURL/diagnostic" `
 $Result | ConvertTo-Json -Depth 8
 ```
 
-The diagnostic is read-only even in LIVE mode. Expect version 1.0.0, status OK, mode DRY_RUN, decision READY if nothing blocks the next build, and deployment_triggered false. The authenticated POST `/test-email` is available only in DRY_RUN and can submit one message per 15-minute window. Verify the email is delivered. Never pass the token in the URL or commit it to Git.
+The diagnostic is read-only in both modes. A fresh dry-run installation with no blockers returns a response like this one.
+
+```json
+{
+  "version": "1.0.1",
+  "status": "OK",
+  "mode": "DRY_RUN",
+  "local_date": "2026-12-19",
+  "recent_deployments": 2,
+  "active_or_unknown": 0,
+  "attempts": [],
+  "decision": "READY",
+  "api_calls": 1,
+  "deployment_triggered": false
+}
+```
+
+Example after the Worker has confirmed a production deployment (selected fields).
+
+```json
+{
+  "status": "OK",
+  "mode": "LIVE",
+  "attempts": [{"publication_date":"2026-12-19","attempt_number":1,"status":"verified"}],
+  "decision": "ALREADY_PUBLISHED",
+  "deployment_triggered": false
+}
+```
+
+The first matching row wins. This snapshot describes blockers and recorded outcomes. It does not predict the next scheduled slot.
+
+| Decision | Meaning |
+| --- | --- |
+| `WAIT_PENDING` | An unresolved attempt exists, possibly from an earlier date. |
+| `WAIT_EXISTING_BUILD` | A recent production deployment is active or its state is unclear. |
+| `ALREADY_PUBLISHED` | D1 confirms today's deployment or a recent successful production deployment was created today at or after 06:05 Paris time. Individual articles are not checked. |
+| `RETRY_LIMIT_REACHED` | Both attempts for today have been used without a confirmed success. |
+| `PREVIOUS_ATTEMPT_NOT_FAILED` | A closed attempt such as an administrative cancellation does not qualify for retry. |
+| `READY` | No blocker was found. This can include one confirmed failure. Only the scheduler decides whether a slot is eligible. |
+
+See [troubleshooting and D1 states](TROUBLESHOOTING.md) for recovery steps.
+
+The authenticated POST `/test-email` is available only in DRY_RUN and can submit one message per 15-minute window. Verify the email is delivered. Never pass the token in the URL or commit it to Git.
 
 Disable the old automatic scheduler (keep the manual workflow), ensure no Pages build is in progress, configure the Cron and set DRY_RUN=false. Check the first real build, the email and CPU logs. To stop automatic submissions, set DRY_RUN=true. Do not run two live schedulers.
+
+## Upgrade from 1.0.0
+
+1. Save the current Worker source and note its bindings, schedule and mode. Keep secrets in the platform.
+2. Update any client that assumes `decision` can only be `READY` or `WAIT_EXISTING_BUILD`. The new diagnostic uses the same HTTP route and JSON fields.
+3. Run `node test-lite.mjs` from the updated checkout. Deploy only the updated `worker.js` to the existing Worker with its bindings preserved. No D1 migration, new permissions or schedule changes are needed.
+4. Check the version and decision with the authenticated diagnostic, then observe the next scheduled cycle. Roll back to the previous Worker source if needed.
 
 ## Operational limits
 
@@ -89,10 +155,11 @@ SELECT * FROM alerts ORDER BY id DESC LIMIT 10;
 ## Files
 
 - `worker.js`: Worker source.
-- `test-lite.mjs`: 26 local regression tests.
+- `test-lite.mjs`: 36 local regression tests using the distributed schema.
 - `schema.sql`: D1 schema for new installations.
 - `Get-PagesQuota.ps1`: optional read-only manual audit.
 - `.gitignore`: excludes local secrets and diagnostic data.
+- `TROUBLESHOOTING.md`: D1 states, incident checks and recovery.
 - `CHANGELOG.md`: version history.
 
 ## References
