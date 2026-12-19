@@ -1,5 +1,5 @@
-/* KikeCorp Publisher 1.0.0 Lite — rebuild Pages, let Hugo select dated posts. */
-const VERSION = '1.0.0';
+/* KikeCorp Publisher 1.0.1 Lite — rebuild Pages, let Hugo select dated posts. */
+const VERSION = '1.0.1';
 const paris = new Intl.DateTimeFormat('sv-SE', {timeZone:'Europe/Paris', year:'numeric', month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit', hourCycle:'h23'});
 const terminal = ['failed','verified','cancelled'];
 const isId = x => typeof x === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(x);
@@ -123,6 +123,22 @@ async function cycle(env,p,now,live) {
   }
   return {decision:await submit(env,p.date,today.length+1,now)};
 }
+// A read-only snapshot. Only the scheduled cycle may reconcile or submit.
+function diagnosticDecision(date, attempts, deployments) {
+  if (attempts.some(a => !terminal.includes(a.status))) return 'WAIT_PENDING';
+  if (deployments.some(d => ['pending', 'unknown'].includes(state(d)))) return 'WAIT_EXISTING_BUILD';
+
+  const today = attempts.filter(a => a.publication_date === date);
+  const deployed = deployments.some(d => {
+    const created = local(Date.parse(d.created_on));
+    return state(d) === 'verified' && created.date === date && created.time >= '06:05';
+  });
+  if (today.some(a => a.status === 'verified') || deployed) return 'ALREADY_PUBLISHED';
+  if (today.length >= 2) return 'RETRY_LIMIT_REACHED';
+  if (today.length && today[0].status !== 'failed') return 'PREVIOUS_ATTEMPT_NOT_FAILED';
+  return 'READY';
+}
+
 export default {
   async scheduled(controller,env) {
     const p=slot(controller.scheduledTime); if(!p) return;
@@ -141,7 +157,7 @@ export default {
     try {config(env);
       if(path==='/test-email'){assert(env.DRY_RUN==='true','Test email requires DRY_RUN=true');const s=await alert(env,new Date(Math.floor(Date.now()/900000)*900000).toISOString(),'LITE_TEST_EMAIL','Test KikeCorp Publisher Lite. Aucun build déclenché.');return json({status:s,deployment_triggered:false},s==='unknown'?502:200);}
       const now=Date.now(),date=local(now).date; const a=await recent(env);const attempts=await rows(env,date);
-      return json({status:'OK',mode:env.DRY_RUN==='true'?'DRY_RUN':'LIVE',local_date:date,recent_deployments:a.length,active_or_unknown:a.filter(d=>['pending','unknown'].includes(state(d))).length,attempts:attempts.map(({publication_date,attempt_number,status})=>({publication_date,attempt_number,status})),decision:a.some(d=>['pending','unknown'].includes(state(d)))||attempts.some(x=>!terminal.includes(x.status))?'WAIT_EXISTING_BUILD':'READY',api_calls:1,deployment_triggered:false});
+      return json({status:'OK',mode:env.DRY_RUN==='true'?'DRY_RUN':'LIVE',local_date:date,recent_deployments:a.length,active_or_unknown:a.filter(d=>['pending','unknown'].includes(state(d))).length,attempts:attempts.map(({publication_date,attempt_number,status})=>({publication_date,attempt_number,status})),decision:diagnosticDecision(date,attempts,a),api_calls:1,deployment_triggered:false});
     }catch(e){console.error('Diagnostic failed',e.message);return json({status:'ERROR',error:e.message,deployment_triggered:false},500);}
   }
 };

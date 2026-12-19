@@ -5,10 +5,9 @@ const src=readFileSync(new URL('./worker.js',import.meta.url),'utf8');
 const {default:worker,cycle,slot}=await import('data:text/javascript;base64,'+Buffer.from(src+'\nexport {cycle,slot};').toString('base64'));
 const original=globalThis.fetch, date='2026-12-13', morning=Date.parse(date+'T05:05:00Z'), hook='https://api.cloudflare.com/client/v4/pages/webhooks/deploy_hooks/test-only';
 function fixture(opts={}) {
- const sql=new DatabaseSync(':memory:');sql.exec(`PRAGMA foreign_keys=ON;
- CREATE TABLE publication_days(publication_date TEXT PRIMARY KEY,status TEXT NOT NULL DEFAULT 'pending',expected_articles TEXT,verified_at TEXT,last_error TEXT,created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
- CREATE TABLE publication_attempts(id INTEGER PRIMARY KEY AUTOINCREMENT,publication_date TEXT NOT NULL,attempt_number INTEGER NOT NULL CHECK(attempt_number BETWEEN 1 AND 2),status TEXT NOT NULL DEFAULT 'reserved',deployment_id TEXT,started_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,finished_at TEXT,error_message TEXT,UNIQUE(publication_date,attempt_number),FOREIGN KEY(publication_date) REFERENCES publication_days(publication_date));
- CREATE TABLE alerts(id INTEGER PRIMARY KEY,period TEXT NOT NULL,alert_type TEXT NOT NULL,message TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'pending',created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,sent_at TEXT,UNIQUE(period,alert_type));`);
+ const sql=new DatabaseSync(':memory:');
+ sql.exec('PRAGMA foreign_keys=ON;');
+ sql.exec(readFileSync(new URL('./schema.sql',import.meta.url),'utf8'));
  function prepare(q,args=[]){return {bind(...v){return prepare(q,v)},run(){return {meta:{changes:Number(sql.prepare(q).run(...args).changes)}}},all(){return {results:sql.prepare(q).all(...args)};},first(){return sql.prepare(q).get(...args);}};}
  const DB={prepare,batch(stmts){sql.exec('BEGIN');try{const r=stmts.map(s=>s.run());sql.exec('COMMIT');return r;}catch(e){sql.exec('ROLLBACK');throw e;}}};
  const sent=[],calls=[];let current=opts.stage||'active';let count=0;
@@ -47,4 +46,75 @@ await test('stale scheduled event never builds',async()=>{const x=fixture();cons
 await test('dry run noon recognizes manual success without mail',async()=>{const x=fixture({dry:true,recent:[{id:'manual',environment:'production',created_on:date+'T08:00:00Z',latest_stage:{name:'deploy',status:'success'}}]});assert.equal((await x.run('12:05')).decision,'ALREADY_DEPLOYED');assert.equal(x.posts(),0);assert.equal(x.sent.length,0);});
 await test('generic project path used and recipient comes only from configuration',async()=>{const x=fixture();await x.run();assert.ok(x.calls[0].url.includes('/projects/example-blog/'));x.setStage('success');await x.run('06:20');assert.equal(x.sent[0].to,'admin@example.com');});
 await test('invalid project and email fail before external calls',async()=>{const x=fixture();x.env.CF_PROJECT_NAME='../wrong';await assert.rejects(x.run(),/Invalid Pages/);x.env.CF_PROJECT_NAME='example-blog';x.env.ALERT_TO='bad';await assert.rejects(x.run(),/Invalid D1 or email/);assert.equal(x.calls.length,0);});
+async function diagnose(x, expected, now=morning) {
+  const clock = Date.now;
+  const changes = () => x.sql.prepare('SELECT total_changes() AS n').get().n;
+  const before = [changes(), x.posts(), x.sent.length, x.calls.length];
+  try {
+    Date.now = () => now;
+    const req = new Request('https://worker.example/diagnostic', {
+      method:'POST', headers:{Authorization:'Bearer token'}
+    });
+    const res = await worker.fetch(req, x.env);
+    assert.equal(res.status, 200);
+    const data = await res.json();
+    assert.equal(data.version, '1.0.1');
+    assert.equal(data.decision, expected);
+    assert.equal(data.deployment_triggered, false);
+    assert.deepEqual([changes(), x.posts(), x.sent.length, x.calls.length - 1], before);
+    assert.equal(x.calls.at(-1).method, 'GET');
+    return data;
+  } finally { Date.now = clock; }
+}
+
+await test('diagnostic ready in dry run with no attempts', async()=>{
+  await diagnose(fixture({dry:true}), 'READY');
+});
+await test('diagnostic distinguishes a tracked request from an external build', async()=>{
+  const x=fixture(); await x.run(); x.setStage('success');
+  await diagnose(x, 'WAIT_PENDING');
+  assert.equal(x.attempts()[0].status,'requested');
+});
+await test('diagnostic keeps an unresolved previous date visible', async()=>{
+  const x=fixture({hookError:true}); await x.run();
+  const data=await diagnose(x, 'WAIT_PENDING', morning+86400000);
+  assert.equal(data.attempts[0].publication_date,date);
+});
+await test('diagnostic reports confirmed production success', async()=>{
+  const x=fixture({stage:'success'}); await x.run(); await x.run('06:20');
+  await diagnose(x,'ALREADY_PUBLISHED');
+  await diagnose(x,'READY',morning+86400000);
+});
+await test('diagnostic distinguishes one rejection from exhausted attempts', async()=>{
+  const x=fixture({hookStatus:400}); await x.run();
+  await diagnose(x,'READY');
+  await x.run('12:05'); await diagnose(x,'RETRY_LIMIT_REACHED',morning+21600000);
+});
+await test('verified second attempt takes priority over cap', async()=>{
+  const x=fixture({stage:'failure'}); await x.run(); await x.run('06:20');
+  await x.run('12:05'); x.setStage('success'); await x.run('12:20');
+  await diagnose(x,'ALREADY_PUBLISHED',morning+22500000);
+});
+await test('diagnostic respects cancellation without recommending another POST', async()=>{
+  const x=fixture({hookError:true}); await x.run();
+  x.sql.exec("UPDATE publication_attempts SET status='cancelled'");
+  await diagnose(x,'PREVIOUS_ATTEMPT_NOT_FAILED');
+});
+const externalBuild = (time,status='success') => ({
+  id:'manual', environment:'production', created_on:date+'T'+time+'Z',
+  latest_stage:{name:'deploy',status}
+});
+await test('diagnostic uses Paris morning cutoff for manual deployments', async()=>{
+  const recent=[externalBuild('05:04:59')], x=fixture({recent});
+  await diagnose(x,'READY');
+  recent[0]=externalBuild('05:05:00');
+  await diagnose(x,'ALREADY_PUBLISHED');
+});
+await test('active external build takes precedence over manual success', async()=>{
+  const recent=[externalBuild('05:06:00','active'),{...externalBuild('05:05:00'),id:'earlier'}];
+  await diagnose(fixture({recent}),'WAIT_EXISTING_BUILD',morning+120000);
+});
+await test('unrecognized external stage blocks readiness', async()=>{
+  await diagnose(fixture({recent:[externalBuild('05:04:00','unexpected')]}),'WAIT_EXISTING_BUILD');
+});
 console.log(`${n} Lite tests passed`);
