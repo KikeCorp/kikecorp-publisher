@@ -1,6 +1,11 @@
 # Changelog
 
-## 1.1.0 — Unreleased
+## 1.1.1 — Unreleased
+
+- Keep bounded admin-only IndexNow request diagnostics in existing state and distinguish local pauses from Retry-After values.
+- Measure the global pause from response receipt and preserve per-URL retries.
+
+## 1.1.0
 
 - Add optional IndexNow reporting, protected manual controls, a separate cron and an additive D1 migration.
 - Keep the publication schedule and the read-only diagnostics unchanged. IndexNow defaults to off.

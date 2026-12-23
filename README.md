@@ -1,12 +1,12 @@
 # KikeCorp Publisher — Lite
 
-[![Version](https://img.shields.io/badge/version-1.1.0-blue)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-1.1.1-blue)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Worker tests](https://github.com/KikeCorp/kikecorp-publisher/actions/workflows/worker-tests.yml/badge.svg?branch=main)](https://github.com/KikeCorp/kikecorp-publisher/actions/workflows/worker-tests.yml)
 
 A small Cloudflare Worker that schedules daily Cloudflare Pages rebuilds. Hugo decides which articles are eligible for publication. The Worker tracks the deployment and sends a success, failure or uncertainty email to an administrator.
 
-## Optional IndexNow integration (1.1.0)
+## Optional IndexNow integration (1.1.1)
 
 The scheduler continues to run without IndexNow. With no INDEXNOW_MODE set, the new endpoint is unavailable. The integration targets one Hugo site per D1 database, with a single XML sitemap, canonical URLs under `/posts/slug/` and PaperMod-style HTML. Keep the existing deployment cron and DB binding.
 
@@ -16,6 +16,8 @@ The scheduler continues to run without IndexNow. With no INDEXNOW_MODE set, the 
 4. Only when ready, set `INDEXNOW_MODE=live`. Existing `DRY_RUN=true` blocks real sends too. Do not disable it solely to test IndexNow because it controls Pages rebuilds. Test a single URL with the manual button before enabling the additional UTC trigger `3,13,23,33,43,53 * * * *`. Use the exact expression. Remove this additional trigger and revert to preview to pause.
 5. The first automatic pass starts a backfill of all eligible posts in batches of six. Later checks compare the active successful Pages production deployment including Git pushes, skipping intermediate releases between polls. Title, description and article HTML changes trigger notifications. A missing sitemap entry requires HTTP 404 or 410 before a deletion is sent. Set a new database for a different site. Maximum 2000 posts, subject to Worker CPU and D1 limits.
 6. HTTP 200 and 202 acknowledge receipt only. Monitor Bing separately. Transient errors back off up to five attempts, 429 pauses batches, permanent failures require manual review. Manual action forces a new submission. Timeouts or failure between sending and writing D1 may produce duplicates. Review D1 history in `indexnow_events` and monitor Worker CPU, especially on the free plan.
+
+The admin panel lists the latest ten HTTP requests separately from per-URL events. It records the batch size, response time, status, Retry-After (seconds, HTTP date, missing or invalid), global pause and a limited diagnostic message from plain text or JSON. These details are stored in the existing D1 state and excluded from read-only snapshots. Past events cannot be reconstructed. No migration or additional secret is required for 1.1.0 installations. A 429 without a usable Retry-After triggers a local ten-minute minimum pause, which is not an upstream guarantee.
 
 The JSON endpoint accepts POST /indexnow with Bearer authentication. Actions are `status`, `preview`, `auto` (one real batch), and `manual` (requires url). The reader is restricted to {"action":"status"} and receives counters plus the latest 100 events. The built-in admin interface is in French. Run `node test-lite.mjs` to exercise all suites with simulated network calls.
 
@@ -106,7 +108,7 @@ The diagnostic is read-only in both modes. A fresh dry-run installation with no 
 
 ```json
 {
-  "version": "1.1.0",
+  "version": "1.1.1",
   "status": "OK",
   "mode": "DRY_RUN",
   "local_date": "2026-12-19",
