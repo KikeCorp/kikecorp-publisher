@@ -1,5 +1,5 @@
-/* KikeCorp Publisher 1.0.1 Lite — rebuild Pages, let Hugo select dated posts. */
-const VERSION = '1.0.1';
+/* KikeCorp Publisher 1.1.0 Lite — rebuild Pages, let Hugo select dated posts. */
+const VERSION = '1.1.0';
 const paris = new Intl.DateTimeFormat('sv-SE', {timeZone:'Europe/Paris', year:'numeric', month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit', hourCycle:'h23'});
 const terminal = ['failed','verified','cancelled'];
 const isId = x => typeof x === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(x);
@@ -141,6 +141,13 @@ function diagnosticDecision(date, attempts, deployments) {
 
 export default {
   async scheduled(controller,env) {
+    if(controller.cron===IX_CRON) {
+      if(env.INDEXNOW_MODE==='live' && env.DRY_RUN==='false') {
+        const r=await indexNow(env).run(env);
+        console.log(JSON.stringify({version:VERSION,cycle:'INDEXNOW',remaining:r.remaining,events:r.events.length}));
+      }
+      return;
+    }
     const p=slot(controller.scheduledTime); if(!p) return;
     const now=Date.now();
     try {
@@ -151,6 +158,10 @@ export default {
   },
   async fetch(request,env) {
     const path=new URL(request.url).pathname;
+    if(path==='/indexnow' && ['preview','live'].includes(env.INDEXNOW_MODE)) {
+      try { return await indexNow(env).handle(request,env); }
+      catch { return json({error:'Configuration IndexNow invalide'},503); }
+    }
     if(!['/diagnostic','/test-email'].includes(path))return new Response('Not found',{status:404});
     if(request.method!=='POST')return new Response('Method not allowed',{status:405});
     if(!env.DIAGNOSTIC_TOKEN||request.headers.get('Authorization')!==`Bearer ${env.DIAGNOSTIC_TOKEN}`)return new Response('Unauthorized',{status:401});
@@ -161,3 +172,306 @@ export default {
     }catch(e){console.error('Diagnostic failed',e.message);return json({status:'ERROR',error:e.message,deployment_triggered:false},500);}
   }
 };
+
+// Optional independent IndexNow cycle. No access to publication reservations.
+const IX_CRON = '3,13,23,33,43,53 * * * *';
+const IX_BATCH = 6;
+const IX_ENDPOINT = 'https://api.indexnow.org/indexnow';
+
+
+function indexNow(env) {
+  const SITE=env.INDEXNOW_SITE, IX_SITE=SITE, IX_KEY=env.INDEXNOW_KEY;
+  assert(typeof SITE==='string' && /^https:\/\/[a-z0-9.-]+$/.test(SITE) && new URL(SITE).origin===SITE,'Invalid IndexNow site');
+  assert(typeof IX_KEY==='string' && /^[a-zA-Z0-9-]{8,128}$/.test(IX_KEY),'Invalid IndexNow key');
+  const failUnless=assert;
+  function reply(value, status = 200) {
+    return new Response(JSON.stringify(value), {status, headers: {
+      "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store"
+    }});
+  }
+  function normalizedSiteURL(value) {
+    // Hugo emits absolute ASCII slugs. Keep URL parsing for all nontrivial inputs.
+    if(typeof value==="string" && value.startsWith(SITE+"/") && /^[a-zA-Z0-9_~./-]+$/.test(value.slice(SITE.length)) && !/(?:^|\/)\.{1,2}(?:\/|$)/.test(value.slice(SITE.length))) return value;
+    const u=new URL(value);
+    failUnless(u.origin===SITE && !u.username && !u.password,"Unexpected sitemap origin");
+    return u.href;
+  }
+  function articleURL(value) {
+    failUnless(typeof value === "string", "Invalid article URL");
+    const u = new URL(value);
+    failUnless(u.origin===SITE && !u.username && !u.password && !u.search && !u.hash && u.pathname.startsWith("/posts/") && u.pathname!=="/posts/", "Unexpected article URL");
+    return u.href;
+  }
+  function unescapeXml(text) {
+    return text.replace(/&(?:amp|lt|gt|quot|apos|#\d+|#x[0-9a-f]+);/gi, token=>{
+      const names={"&amp;":"&","&lt;":"<","&gt;":">","&quot;":"\"","&apos;":"'"};
+      if (Object.hasOwn(names,token)) return names[token];
+      if (token.startsWith("&#")) return String.fromCodePoint(token[2].toLowerCase()==="x"?parseInt(token.slice(3,-1),16):Number(token.slice(2,-1)));
+      return token;
+    });
+  }
+  // Deliberately limited to the standard, single Hugo sitemap format.
+  // A sitemap index or unsupported XML shape fails closed.
+  function parseSitemap(xml) {
+    failUnless(/<urlset(?:\s[^>]*)?>/.test(xml) && /<\/urlset>\s*$/.test(xml) && !/<!DOCTYPE|<!ENTITY/i.test(xml), "Unsupported sitemap format");
+    const entries=[...xml.matchAll(/<url(?:\s[^>]*)?>\s*([\s\S]*?)<\/url>/g)];
+    failUnless(entries.length>0, "Empty sitemap");
+    const urls=new Set();
+    for(const entry of entries) {
+      const locs=[...entry[1].matchAll(/<loc>\s*([^<]+?)\s*<\/loc>/g)];
+      failUnless(locs.length===1, "Invalid sitemap entry");
+      urls.add(normalizedSiteURL(unescapeXml(locs[0][1])));
+    }
+    return urls;
+  }
+  function canonicalMatches(html,url) {
+    // Match a link rel=canonical in the HTML head, in either attribute order.
+    const end=html.search(/<\/head\s*>/i);
+    const head=end===-1?html:html.slice(0,end);
+    for(const match of head.matchAll(/<link\b[^>]*>/gi)) {
+      const attrs={};
+      for(const a of match[0].matchAll(/\b(rel|href)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/gi)) attrs[a[1].toLowerCase()]=a[2]??a[3]??a[4];
+      if ((attrs.rel||"").toLowerCase().split(/\s+/).includes("canonical") && attrs.href) {
+        try {if(new URL(unescapeXml(attrs.href),SITE).href===url) return true;} catch { /* malformed link */ }
+      }
+    }
+    return false;
+  }
+  async function ixFetch(url, options = {}) {
+    return fetch(url, { ...options, redirect:'manual', signal:AbortSignal.timeout(6000) });
+  }
+
+  async function ixDeployment(env) {
+    failUnless(/^[a-f0-9]{32}$/i.test(env.CF_ACCOUNT_ID) && typeof env.CF_PROJECT_NAME==='string' && /^[a-zA-Z0-9_-]{1,62}$/.test(env.CF_PROJECT_NAME) && env.CF_API_TOKEN, 'Configuration Pages invalide');
+    const res = await ixFetch('https://api.cloudflare.com/client/v4/accounts/'+env.CF_ACCOUNT_ID+'/pages/projects/'+env.CF_PROJECT_NAME,
+      {headers:{Authorization:'Bearer '+env.CF_API_TOKEN}});
+    failUnless(res.status===200,'Lecture Pages HTTP '+res.status);
+    const data = await res.json(), d = data.result?.canonical_deployment;
+    failUnless(data.success===true && d?.environment==='production' && d.latest_stage?.name==='deploy' &&
+      d.latest_stage.status==='success' && !d.is_skipped && /^[a-zA-Z0-9-]{1,100}$/.test(d.id||''), 'Production non confirmée');
+    return d.id;
+  }
+
+  async function ixSource() {
+    const keyLocation = IX_SITE+'/'+IX_KEY+'.txt';
+    const key = await ixFetch(keyLocation);
+    failUnless(key.status===200 && (await key.text()).trim()===IX_KEY,'Clé publique absente ou incorrecte');
+    const map = await ixFetch(IX_SITE+'/sitemap.xml');
+    failUnless(map.status===200,'Sitemap HTTP '+map.status);
+    const urls = [...parseSitemap(await map.text())].filter(u=>u.startsWith(SITE+'/posts/') && /^\/posts\/[^/?#]+\/$/.test(u.slice(SITE.length)));
+    failUnless(urls.length>0 && urls.length<=2000,'Volume du sitemap inattendu');
+    return {keyLocation,urls};
+  }
+
+  async function ixCheck(url, present) {
+    const res = await ixFetch(articleURL(url));
+    if (!present) {
+      await res.body?.cancel();
+      failUnless([404,410].includes(res.status),'Suppression non confirmée');
+      return 'deleted';
+    }
+    failUnless(res.status===200 && /text\/html/i.test(res.headers.get('content-type')||''),'Page indisponible');
+    const html = await res.text();
+    failUnless(canonicalMatches(html,url) && !/\b(noindex|none)\b/i.test(res.headers.get('x-robots-tag')||'') &&
+      !/<meta\b(?=[^>]*\bname=["']?(?:robots|bingbot)\b)[^>]*\b(?:noindex|none)\b/i.test(html),'Page exclue');
+    // Exclude dynamic navigation, footer and related article links.
+    const body = html.match(/<div\b[^>]*\bclass=["']?post-content\b[^>]*>([\s\S]*?)(?=<footer\b|<\/article>)/i);
+    const head = html.split(/<\/head>/i,1)[0];
+    const title = head.match(/<title[^>]*>[\s\S]*?<\/title>/i)?.[0]||'';
+    const desc = head.match(/<meta\b[^>]*name=["']?description\b[^>]*>/i)?.[0]||'';
+    const content = body?.[1] || html.match(/<article\b[^>]*>[\s\S]*?<\/article>/i)?.[0];
+    failUnless(title && content,'Structure article inconnue');
+    const bytes = new TextEncoder().encode(JSON.stringify([title,desc,content]));
+    return [...new Uint8Array(await crypto.subtle.digest('SHA-256',bytes))].map(n=>n.toString(16).padStart(2,'0')).join('');
+  }
+
+  function ixRead(row) {
+    failUnless(row,'Migration D1 manquante');
+    const state = JSON.parse(row.state);
+    state.items ||= {};
+    return state;
+  }
+  async function ixRun(env, action='auto', target='') {
+    const live = action!=='preview';
+    failUnless(['true','false'].includes(env.DRY_RUN),'DRY_RUN invalide');
+    failUnless(!live || (env.INDEXNOW_MODE==='live' && env.DRY_RUN==='false'),'Envoi désactivé');
+    const db = env.DB, now=Date.now(), owner=crypto.randomUUID();
+    const sql=(q,...args)=>db.prepare(q).bind(...args);
+    if(live) {
+      const lock=await sql('UPDATE indexnow_state SET owner=?,expires=? WHERE id=1 AND expires<?',owner,now+180000,now).run();
+      failUnless(lock.meta.changes===1,'Traitement en cours ou migration absente');
+    }
+    try {
+      const row=await db.prepare('SELECT * FROM indexnow_state WHERE id=1').first();
+      const st=ixRead(row), items=st.items;
+      failUnless(!st.site || st.site===SITE,'Configuration Pages modifiée, utiliser une base dédiée');
+      st.site=SITE;
+      const deployment=await ixDeployment(env);
+      if(live && st.pause>now && target) throw Error('Délai de reprise en cours');
+      const changed=deployment!==st.deployment;
+      const events=[];
+      const result={deployment,mode:live?'live':'preview',events};
+      const save=async()=>{
+        result.remaining=Object.values(items).filter(x=>x.checked!==deployment && !x.blocked).length;
+        result.blocked=Object.values(items).filter(x=>x.blocked).length;
+        if(!live) return result;
+        const writes=events.map(e=>sql('INSERT INTO indexnow_events(ts,deployment,url,reason,status,http,attempts) SELECT ?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM indexnow_state WHERE id=1 AND owner=?)',
+          now,deployment,e.url,e.reason,e.status,e.http??null,e.attempts,owner));
+        writes.push(sql('UPDATE indexnow_state SET state=?,owner=NULL,expires=0,last_check=?,error=NULL WHERE id=1 AND owner=?',JSON.stringify(st),now,owner));
+        const saved=await db.batch(writes);
+        failUnless(saved.at(-1).meta.changes===1,'Verrou expiré');
+        return result;
+      };
+      if(live && st.pause>now) return await save();
+      if(action==='auto' && !changed && !Object.values(items).some(x=>x.checked!==deployment && !x.blocked && !(x.next>now))) return await save();
+      const {urls,keyLocation}=await ixSource();
+      const present=new Set(urls);
+      result.total=urls.length;
+      if(target) failUnless(present.has(target) || items[target]?.hash,'URL hors catalogue');
+      if(changed) {
+        st.deployment=deployment;
+        for(const x of Object.values(items)) {
+          if(x.blocked && x.reason==='verification') {x.blocked=false;x.count=0;}
+        }
+      }
+      for(const url of urls) items[url] ||= {};
+      const candidates=Object.keys(items).filter(url=>{
+        const x=items[url];
+        if(target) return url===target;
+        return !x.blocked && x.checked!==deployment && !(x.next>now);
+      }).sort((a,b)=>Number(!!items[a].hash)-Number(!!items[b].hash));
+      const selected=candidates.slice(0,IX_BATCH);
+      if(target && items[target].next>now && !items[target].blocked) throw Error('Délai de reprise en cours');
+      if(target && items[target].blocked) Object.assign(items[target],{count:0,blocked:false});
+      const batch=[];
+      function fail(url,reason,http,delay=0,permanent=false) {
+        const x=items[url], attempts=(x.count||0)+1;
+        Object.assign(x,{count:attempts,reason,checked:null,blocked:permanent||attempts>=5,
+          next:now+Math.max(delay,600000*2**(attempts-1))});
+        events.push({url,reason,status:x.blocked?'bloqué':'à réessayer',attempts,http});
+      }
+      for(const url of selected) {
+        const x=items[url];
+        if(!present.has(url) && !x.hash) {delete items[url];continue;}
+        let hash;
+        try {hash=await ixCheck(url,present.has(url));}
+        catch {fail(url,'verification',null);continue;}
+        if(hash===x.hash && !target && !x.force) {items[url]={hash,checked:deployment};continue;}
+        const reason=hash==='deleted'?'suppression':target?'manuel':x.hash?'modification':'nouveau';
+        batch.push({url,hash,reason});
+      }
+      if(!live) {
+        result.wouldSubmit=batch.map(({url,reason})=>({url,reason}));
+        return await save();
+      }
+      if(batch.length) {
+        failUnless(await ixDeployment(env)===deployment && Date.now()<now+120000,'Déploiement modifié ou délai dépassé');
+        let http=0, delay=0;
+        try {
+          const response=await ixFetch(IX_ENDPOINT,{method:'POST',headers:{'Content-Type':'application/json; charset=utf-8'},
+            body:JSON.stringify({host:new URL(SITE).hostname,key:IX_KEY,keyLocation,urlList:batch.map(x=>x.url)})});
+          http=response.status;
+          await response.body?.cancel();
+          const retry=response.headers.get('Retry-After');
+          if(retry) delay=(/^\d+$/.test(retry)?Number(retry)*1000:Date.parse(retry)-now)||0;
+        } catch { /* Unknown receipt, retry with backoff. */ }
+        if(http===429 || delay>0) st.pause=now+Math.max(600000,delay);
+        for(const {url,hash,reason} of batch) {
+          if(http===200 || http===202) {
+            events.push({url,reason,http,status:http===200?'reçu':'accepté, vérification en attente',attempts:(items[url].count||0)+1});
+            if(hash==='deleted') delete items[url];
+            else items[url]={hash,checked:deployment};
+          } else { if(target) items[url].force=true; fail(url,reason,http,delay,!!http && http<500 && ![408,425,429].includes(http)); }
+        }
+      }
+      return await save();
+    } catch(err) {
+      if(live) await sql('UPDATE indexnow_state SET owner=NULL,expires=0,error=?,last_check=? WHERE id=1 AND owner=?',
+        ixError(err),now,owner).run();
+      throw err;
+    }
+  }
+  function ixError(err) {
+    return /^(Lecture Pages HTTP|Production non|Clé publique|Sitemap HTTP|Volume du|Déploiement modifié|Traitement en|Délai de|URL hors|Envoi désactivé|Migration D1|Configuration Pages)/.test(err.message)?err.message:'Échec du contrôle IndexNow, vérifier D1, réseau et configuration';
+  }
+  async function ixHandle(request,env) {
+    const page=()=>new Response(ixPage(),{headers:{'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-store',
+      'X-Robots-Tag':'noindex, nofollow','Referrer-Policy':'no-referrer',
+      'Content-Security-Policy':"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"}});
+    if(request.method==='GET') return page();
+    if(request.method!=='POST') return reply({error:'POST requis'},405);
+    const reader=typeof env.INDEXNOW_READ_TOKEN==='string' && env.INDEXNOW_READ_TOKEN.length>=32 &&
+      request.headers.get('Authorization')==='Bearer '+env.INDEXNOW_READ_TOKEN;
+    if(!reader && (typeof env.INDEXNOW_TOKEN!=='string' || env.INDEXNOW_TOKEN.length<32 || request.headers.get('Authorization')!=='Bearer '+env.INDEXNOW_TOKEN))
+      return reply({error:'Jeton refusé'},401);
+    try {
+      const {action,url}=await request.json();
+      if(reader && action!=='status') return reply({error:'Lecture seule'},403);
+      if(action==='status') {
+        const row=await env.DB.prepare('SELECT * FROM indexnow_state WHERE id=1').first();
+        const state=ixRead(row), entries=Object.entries(state.items);
+        const history=(await env.DB.prepare('SELECT * FROM indexnow_events ORDER BY id DESC LIMIT 100').all()).results;
+        if(reader) return reply({version:VERSION,site:SITE,last:row.last_check,live:env.INDEXNOW_MODE==='live' && env.DRY_RUN==='false',
+          error:!!row.error,total:entries.length,received:entries.filter(([,x])=>x.hash).length,
+          waiting:entries.filter(([,x])=>x.checked!==state.deployment&&!x.blocked).length,
+          blocked:entries.filter(([,x])=>x.blocked).length,
+          history:history.map(({url,http,ts,attempts,status,reason})=>({url,http,ts,attempts,status,reason}))});
+        return reply({mode:env.INDEXNOW_MODE==='live' && env.DRY_RUN==='false'?'live':'simulation',last:row.last_check,error:row.error,
+          deployment:state.deployment,total:entries.length,received:entries.filter(([,x])=>x.hash).length,
+          waiting:entries.filter(([,x])=>x.checked!==state.deployment&&!x.blocked).length,
+          blocked:entries.filter(([,x])=>x.blocked).map(([u])=>u),pause:state.pause,history});
+      }
+      if(!['preview','auto','manual'].includes(action)) return reply({error:'Action inconnue'},400);
+      if(action==='manual' && (typeof url!=='string'||!url.startsWith(IX_SITE+'/posts/'))) return reply({error:'URL article requise'},400);
+      return reply(await ixRun(env,action,action==='manual'?url:''));
+    } catch(err) {return reply({error:ixError(err)},409);}
+  }
+
+  function ixPage() {
+    return `<!doctype html><html lang="fr"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>IndexNow · KikeCorp</title><style>
+  *{box-sizing:border-box}body{margin:0 auto;padding:32px 5%;max-width:1180px;background:#f2f6fa;color:#122c44;font:16px/1.5 system-ui}
+  header{border-top:5px solid #09776c;padding-top:16px;color:#08665d;font-weight:700}h1{font-size:32px;margin:6px 0}
+  section,form{padding:18px;border:1px solid #d5e0ea;border-radius:12px;background:white;margin:14px 0;overflow:auto}
+  form,#cards{display:flex;gap:12px;flex-wrap:wrap}input,button{padding:12px;border-radius:7px;border:1px solid #aebeca;font:inherit}
+  input{flex:1;min-width:0}button{background:#0d4767;color:white;cursor:pointer;border:none}button:hover{background:#116583}button:disabled{opacity:.55}
+  #cards div{min-width:130px;flex:1;background:#e8f4f3;padding:14px;border-radius:9px}strong{display:block;font-size:26px}
+  td,th{text-align:left;padding:10px;border-bottom:1px solid #e4ecf1;font-size:14px;overflow-wrap:anywhere}
+  table{width:100%;border-collapse:collapse;min-width:720px}td:first-child{width:145px}#msg,#info{white-space:pre-wrap;overflow-wrap:anywhere}
+  #msg{color:#8e4204}h2{font-size:18px}small{color:#416176}</style>
+<header>KIKECORP &nbsp; / &nbsp; PUBLISHER</header><h1>Suivi IndexNow</h1>
+<small>Les réponses 200 et 202 confirment la réception de la notification. L’indexation reste à vérifier dans Bing.</small>
+<form id="auth"><input type="password" id="token" autocomplete="off" placeholder="Jeton IndexNow" aria-label="Jeton IndexNow" required><button>Actualiser</button></form>
+<p id="msg" role="status"></p><main hidden>
+<section><div id="cards"></div><p id="info"></p><button id="preview">Simuler le prochain lot</button> <button id="auto">Traiter le prochain lot</button></section>
+<form id="send"><input type="url" required id="url" aria-label="URL de l’article" placeholder="https://example.org/posts/…/"><button id="manual">Signaler cette URL</button></form>
+<section><h2>100 dernières opérations</h2><table><thead><tr><th>Heure de Paris</th><th>Article</th><th>Motif</th><th>HTTP</th><th>État</th><th>Essai</th></tr></thead><tbody></tbody></table></section></main>
+<script>
+  const el=s=>document.querySelector(s),date=t=>t?new Date(t).toLocaleString('fr-FR',{timeZone:'Europe/Paris'}):'—';
+  async function call(action){
+   const r=await fetch('/indexnow',{method:'POST',headers:{Authorization:'Bearer '+el('#token').value,'Content-Type':'application/json'},body:JSON.stringify({action,url:el('#url').value.trim()})});
+   const data=await r.json();if(!r.ok)throw Error(data.error||'Erreur HTTP '+r.status);return data;
+  }
+  async function run(action){
+   if(['manual','auto'].includes(action)&&!confirm('Confirmer l’envoi réel à IndexNow ?'))return;
+   const buttons=document.querySelectorAll('button');buttons.forEach(b=>b.disabled=true);
+   el('#msg').textContent='Contrôle en cours…';let live=false;
+   try{
+   const result=action==='status'?null:await call(action);
+   const s=await call('status');live=s.mode==='live';el('main').hidden=false;
+   el('#cards').replaceChildren();
+   for(const [label,n] of [['Mode',s.mode],['URL suivies',s.total],['Déjà reçues',s.received],['À vérifier',s.waiting],['Bloquées',s.blocked.length]]){
+   const d=document.createElement('div'),v=document.createElement('strong');v.textContent=n;d.append(label,v);el('#cards').append(d)}
+   el('#info').textContent=['Dernier contrôle réel · '+date(s.last),'Déploiement · '+(s.deployment||'—'),s.error,s.pause>Date.now()?'Reprise à partir du '+date(s.pause):'',...s.blocked].filter(Boolean).join('\\n');
+   el('tbody').replaceChildren();
+   for(const e of s.history){const tr=el('tbody').insertRow();for(const t of [date(e.ts),new URL(e.url).pathname,e.reason,e.http??'—',e.status,e.attempts])tr.insertCell().textContent=t;}
+   el('#msg').textContent=action==='preview'?['Simulation · '+result.total+' articles au catalogue, lot de 6 maximum',...result.wouldSubmit.map(x=>x.reason+' · '+x.url),...result.events.map(x=>'Contrôle impossible · '+x.url)].join('\\n'):result?'Lot contrôlé · '+result.events.length+' événements enregistrés':'';
+   }catch(e){el('#msg').textContent=e.message;el('main').hidden=true}
+   finally{buttons.forEach(b=>b.disabled=false);el('#manual').disabled=el('#auto').disabled=!live}
+  }
+  el('#auth').onsubmit=e=>{e.preventDefault();run('status')};el('#send').onsubmit=e=>{e.preventDefault();run('manual')};
+  for(const a of ['auto','preview'])el('#'+a).onclick=()=>run(a);
+</script></html>`;
+  }
+  return {run:ixRun,handle:ixHandle};
+}
