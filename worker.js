@@ -1,5 +1,5 @@
-/* KikeCorp Publisher 1.1.1 Lite — rebuild Pages, let Hugo select dated posts. */
-const VERSION = '1.1.1';
+/* KikeCorp Publisher 1.2.0 Lite — rebuild Pages, let Hugo select dated posts. */
+const VERSION = '1.2.0';
 const paris = new Intl.DateTimeFormat('sv-SE', {timeZone:'Europe/Paris', year:'numeric', month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit', hourCycle:'h23'});
 const terminal = ['failed','verified','cancelled'];
 const isId = x => typeof x === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(x);
@@ -158,7 +158,7 @@ export default {
   },
   async fetch(request,env) {
     const path=new URL(request.url).pathname;
-    if(path==='/indexnow' && ['preview','live'].includes(env.INDEXNOW_MODE)) {
+    if(path==='/indexnow' && ['preview','live','local'].includes(env.INDEXNOW_MODE)) {
       try { return await indexNow(env).handle(request,env); }
       catch { return json({error:'Configuration IndexNow invalide'},503); }
     }
@@ -334,10 +334,12 @@ function indexNow(env) {
     state.items ||= {};
     return state;
   }
-  async function ixRun(env, action='auto', target='') {
+  async function ixRun(env, action='auto', target='', receipt={}) {
+    const local=action==='reserve' || action==='report';
+    const reporting=action==='report';
     const live = action!=='preview';
     failUnless(['true','false'].includes(env.DRY_RUN),'DRY_RUN invalide');
-    failUnless(!live || (env.INDEXNOW_MODE==='live' && env.DRY_RUN==='false'),'Envoi désactivé');
+    failUnless(!live || (env.INDEXNOW_MODE===(local?'local':'live') && env.DRY_RUN==='false'),'Envoi désactivé');
     const db = env.DB, now=Date.now(), owner=crypto.randomUUID();
     const sql=(q,...args)=>db.prepare(q).bind(...args);
     if(live) {
@@ -349,7 +351,8 @@ function indexNow(env) {
       const st=ixRead(row), items=st.items;
       failUnless(!st.site || st.site===SITE,'Configuration Pages modifiée, utiliser une base dédiée');
       st.site=SITE;
-      const deployment=await ixDeployment(env);
+      // Receipts describe the exact reserved deployment, even after a new Git push.
+      const deployment=reporting ? st.deployment : await ixDeployment(env);
       if(live && st.pause>now && target) throw Error('Délai de reprise en cours');
       const changed=deployment!==st.deployment;
       const events=[];
@@ -365,12 +368,56 @@ function indexNow(env) {
         failUnless(saved.at(-1).meta.changes===1,'Verrou expiré');
         return result;
       };
+      function fail(url,reason,http,delay=0,permanent=false) {
+        const x=items[url], attempts=(x.count||0)+1;
+        Object.assign(x,{count:attempts,reason,checked:null,blocked:permanent||attempts>=5,
+          next:now+Math.max(delay,600000*2**(attempts-1))});
+        events.push({url,reason,status:x.blocked?'bloqué':'à réessayer',attempts,http});
+      }
+      function record(batch,http,delay,retry,message,receivedAt) {
+        if(http===429 || delay>0) st.pause=receivedAt+Math.max(600000,delay);
+        st.requests=[{ts:receivedAt,http,source:local?'local':'worker',size:batch.length,retry,message,
+          until:st.pause>receivedAt?st.pause:null},...(st.requests||[])].slice(0,10);
+        for(const {url,hash,reason} of batch) {
+          if(http===200 || http===202) {
+            events.push({url,reason,http,status:http===200?'reçu':'accepté, vérification en attente',attempts:(items[url].count||0)+1});
+            if(hash==='deleted') delete items[url];
+            else items[url]={hash,checked:deployment};
+          } else { if(reason==='manuel') items[url].force=true; fail(url,reason,http,delay,!!http && http<500 && ![408,425,429].includes(http)); }
+        }
+      }
+      if(reporting) {
+        const {ticket,http,retryAfter=''}=receipt;
+        failUnless(typeof ticket==='string' && ticket.length===36,'Ticket invalide');
+        if(st.lastTicket===ticket) {
+          result.duplicate=true;
+          return await save();
+        }
+        failUnless(st.pending?.ticket===ticket && st.pending.expires>now,'Ticket expiré ou inconnu');
+        failUnless(Number.isInteger(http) && (http===0 || (http>=200 && http<=599)) &&
+          typeof retryAfter==='string' && retryAfter.length<=128,'Reçu invalide');
+        const {retry,delay}=retryInfo(retryAfter,now);
+        record(st.pending.batch,http,delay,retry,'Résultat déclaré par le client local',now);
+        st.lastTicket=ticket;
+        delete st.pending;
+        return await save();
+      }
+      if(live && st.pending) {
+        failUnless(st.pending.expires<=now,'Lot local réservé, attendre le retour du poste');
+        // A lost client may already have sent the request. Never mark it received.
+        record(st.pending.batch,0,0,'absent','Réservation expirée, réception inconnue',now);
+        delete st.pending;
+        result.expired=true;
+        return await save();
+      }
+      if(local && st.pause>now) throw Error('Délai de reprise en cours');
       if(live && st.pause>now) return await save();
       if(action==='auto' && !changed && !Object.values(items).some(x=>x.checked!==deployment && !x.blocked && !(x.next>now))) return await save();
       const {urls,keyLocation}=await ixSource();
       const present=new Set(urls);
       result.total=urls.length;
-      if(target) failUnless(present.has(target) || items[target]?.hash,'URL hors catalogue');
+      if(target) failUnless(present.has(target) || (!local && items[target]?.hash),'URL hors catalogue');
+      if(local && target) failUnless(!items[target]?.blocked,'Article bloqué, vérifier le Publisher');
       if(changed) {
         st.deployment=deployment;
         for(const x of Object.values(items)) {
@@ -387,19 +434,14 @@ function indexNow(env) {
       if(target && items[target].next>now && !items[target].blocked) throw Error('Délai de reprise en cours');
       if(target && items[target].blocked) Object.assign(items[target],{count:0,blocked:false});
       const batch=[];
-      function fail(url,reason,http,delay=0,permanent=false) {
-        const x=items[url], attempts=(x.count||0)+1;
-        Object.assign(x,{count:attempts,reason,checked:null,blocked:permanent||attempts>=5,
-          next:now+Math.max(delay,600000*2**(attempts-1))});
-        events.push({url,reason,status:x.blocked?'bloqué':'à réessayer',attempts,http});
-      }
+      result.checked=selected.length;
       for(const url of selected) {
         const x=items[url];
         if(!present.has(url) && !x.hash) {delete items[url];continue;}
         let hash;
         try {hash=await ixCheck(url,present.has(url));}
         catch {fail(url,'verification',null);continue;}
-        if(hash===x.hash && !target && !x.force) {items[url]={hash,checked:deployment};continue;}
+        if(hash===x.hash && (!target || local) && !x.force) {items[url]={hash,checked:deployment};continue;}
         const reason=hash==='deleted'?'suppression':target?'manuel':x.hash?'modification':'nouveau';
         batch.push({url,hash,reason});
       }
@@ -409,6 +451,13 @@ function indexNow(env) {
       }
       if(batch.length) {
         failUnless(await ixDeployment(env)===deployment && Date.now()<now+120000,'Déploiement modifié ou délai dépassé');
+        if(local) {
+          const ticket=crypto.randomUUID();
+          const expires=Date.now()+15*60*1000;
+          st.pending={ticket,expires,batch};
+          result.reservation={ticket,expires,urls:batch.map(x=>x.url)};
+          return await save();
+        }
         let http=0, delay=0, retry='absent', message='Aucune réponse HTTP';
         let receivedAt=now;
         try {
@@ -422,16 +471,7 @@ function indexNow(env) {
             await response.body?.cancel();
           } else message=await responseDetail(response);
         } catch { /* Keep any HTTP status already received. */ }
-        if(http===429 || delay>0) st.pause=receivedAt+Math.max(600000,delay);
-        st.requests=[{ts:receivedAt,http,size:batch.length,retry,message,
-          until:st.pause>receivedAt?st.pause:null},...(st.requests||[])].slice(0,10);
-        for(const {url,hash,reason} of batch) {
-          if(http===200 || http===202) {
-            events.push({url,reason,http,status:http===200?'reçu':'accepté, vérification en attente',attempts:(items[url].count||0)+1});
-            if(hash==='deleted') delete items[url];
-            else items[url]={hash,checked:deployment};
-          } else { if(target) items[url].force=true; fail(url,reason,http,delay,!!http && http<500 && ![408,425,429].includes(http)); }
-        }
+        record(batch,http,delay,retry,message,receivedAt);
       }
       return await save();
     } catch(err) {
@@ -441,7 +481,7 @@ function indexNow(env) {
     }
   }
   function ixError(err) {
-    return /^(Lecture Pages HTTP|Production non|Clé publique|Sitemap HTTP|Volume du|Déploiement modifié|Traitement en|Délai de|URL hors|Envoi désactivé|Migration D1|Configuration Pages)/.test(err.message)?err.message:'Échec du contrôle IndexNow, vérifier D1, réseau et configuration';
+    return /^(Ticket |Reçu invalide|Lot local |Article bloqué|Lecture Pages HTTP|Production non|Clé publique|Sitemap HTTP|Volume du|Déploiement modifié|Traitement en|Délai de|URL hors|Envoi désactivé|Migration D1|Configuration Pages)/.test(err.message)?err.message:'Échec du contrôle IndexNow, vérifier D1, réseau et configuration';
   }
   async function ixHandle(request,env) {
     const page=()=>new Response(ixPage(),{headers:{'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-store',
@@ -451,21 +491,34 @@ function indexNow(env) {
     if(request.method!=='POST') return reply({error:'POST requis'},405);
     const reader=typeof env.INDEXNOW_READ_TOKEN==='string' && env.INDEXNOW_READ_TOKEN.length>=32 &&
       request.headers.get('Authorization')==='Bearer '+env.INDEXNOW_READ_TOKEN;
-    if(!reader && (typeof env.INDEXNOW_TOKEN!=='string' || env.INDEXNOW_TOKEN.length<32 || request.headers.get('Authorization')!=='Bearer '+env.INDEXNOW_TOKEN))
+    const client=typeof env.INDEXNOW_LOCAL_TOKEN==='string' && env.INDEXNOW_LOCAL_TOKEN.length>=32 &&
+      env.INDEXNOW_LOCAL_TOKEN!==env.INDEXNOW_TOKEN && env.INDEXNOW_LOCAL_TOKEN!==env.INDEXNOW_READ_TOKEN &&
+      request.headers.get('Authorization')==='Bearer '+env.INDEXNOW_LOCAL_TOKEN;
+    if(!client && !reader && (typeof env.INDEXNOW_TOKEN!=='string' || env.INDEXNOW_TOKEN.length<32 || request.headers.get('Authorization')!=='Bearer '+env.INDEXNOW_TOKEN))
       return reply({error:'Jeton refusé'},401);
     try {
-      const {action,url}=await request.json();
+      const input=await request.json();
+      const {action,url}=input;
+      if(client && !['status','preview','reserve','report'].includes(action)) return reply({error:'Accès local limité'},403);
+      if(action==='reserve' || action==='report') {
+        if(!client) return reply({error:'Jeton local requis'},403);
+        if(action==='reserve' && url!==undefined && (typeof url!=='string' || !url.startsWith(SITE+'/posts/')))
+          return reply({error:'URL article invalide'},400);
+        return reply(await ixRun(env,action,action==='reserve'?url:'',input));
+      }
       if(reader && action!=='status') return reply({error:'Lecture seule'},403);
       if(action==='status') {
         const row=await env.DB.prepare('SELECT * FROM indexnow_state WHERE id=1').first();
         const state=ixRead(row), entries=Object.entries(state.items);
         const history=(await env.DB.prepare('SELECT * FROM indexnow_events ORDER BY id DESC LIMIT 100').all()).results;
-        if(reader) return reply({version:VERSION,site:SITE,last:row.last_check,live:env.INDEXNOW_MODE==='live' && env.DRY_RUN==='false',
+        if(client) return reply({version:VERSION,site:SITE,mode:env.INDEXNOW_MODE,dryRun:env.DRY_RUN!=='false',
+          pause:state.pause||0,reservedUntil:state.pending?.expires||0,history});
+        if(reader) return reply({version:VERSION,site:SITE,last:row.last_check,live:['live','local'].includes(env.INDEXNOW_MODE) && env.DRY_RUN==='false',
           error:!!row.error,total:entries.length,received:entries.filter(([,x])=>x.hash).length,
           waiting:entries.filter(([,x])=>x.checked!==state.deployment&&!x.blocked).length,
           blocked:entries.filter(([,x])=>x.blocked).length,
           history:history.map(({url,http,ts,attempts,status,reason})=>({url,http,ts,attempts,status,reason}))});
-        return reply({mode:env.INDEXNOW_MODE==='live' && env.DRY_RUN==='false'?'live':'simulation',last:row.last_check,error:row.error,
+        return reply({mode:env.DRY_RUN==='false'?({local:'local',live:'live'}[env.INDEXNOW_MODE]||'simulation'):'simulation',last:row.last_check,error:row.error,
           deployment:state.deployment,total:entries.length,received:entries.filter(([,x])=>x.hash).length,
           waiting:entries.filter(([,x])=>x.checked!==state.deployment&&!x.blocked).length,
           blocked:entries.filter(([,x])=>x.blocked).map(([u])=>u),pause:state.pause,requests:state.requests||[],history});
@@ -493,7 +546,7 @@ function indexNow(env) {
 <form id="auth"><input type="password" id="token" autocomplete="off" placeholder="Jeton IndexNow" aria-label="Jeton IndexNow" required><button>Actualiser</button></form>
 <p id="msg" role="status"></p><main hidden>
 <section><div id="cards"></div><p id="info"></p><button id="preview">Simuler le prochain lot</button> <button id="auto">Traiter le prochain lot</button></section>
-<form id="send"><input type="url" required id="url" aria-label="URL de l’article" placeholder="https://example.org/posts/…/"><button id="manual">Signaler cette URL</button></form>
+<form id="send"><input type="url" required id="url" aria-label="URL de l’article" placeholder="${SITE}/posts/…/"><button id="manual">Signaler cette URL</button></form>
 <section><h2>10 dernières requêtes IndexNow</h2><div id="requests"></div></section>
 <section><h2>100 dernières opérations</h2><table><thead><tr><th>Heure de Paris</th><th>Article</th><th>Motif</th><th>HTTP</th><th>État</th><th>Essai</th></tr></thead><tbody></tbody></table></section></main>
 <script>
@@ -518,7 +571,7 @@ function indexNow(env) {
    if(!s.requests?.length) log.textContent='Aucun détail enregistré depuis la mise à jour.';
    for(const r of s.requests||[]){
      const p=document.createElement('p');
-     p.textContent=[date(r.ts),r.size+' URL','HTTP '+(r.http||'—'),'Retry-After · '+r.retry,
+     p.textContent=[date(r.ts),r.source||'worker',r.size+' URL','HTTP '+(r.http||'—'),'Retry-After · '+r.retry,
        r.until?'Fin de pause globale · '+date(r.until):'',r.message].filter(Boolean).join(' | ');
      log.append(p);
    }

@@ -1,6 +1,11 @@
 # Changelog
 
-## 1.1.1 — Unreleased
+## 1.2.0 — Unreleased
+
+- Add opt-in local delivery with a dedicated token, exclusive reservations and idempotent D1 receipts.
+- Keep scheduled builds, existing live/preview modes and dashboard history compatible.
+
+## 1.1.1
 
 - Keep bounded admin-only IndexNow request diagnostics in existing state and distinguish local pauses from Retry-After values.
 - Measure the global pause from response receipt and preserve per-URL retries.
