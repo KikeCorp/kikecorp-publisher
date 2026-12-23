@@ -1,12 +1,12 @@
 # KikeCorp Publisher — Lite
 
-[![Version](https://img.shields.io/badge/version-1.1.1-blue)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-1.2.0-blue)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Worker tests](https://github.com/KikeCorp/kikecorp-publisher/actions/workflows/worker-tests.yml/badge.svg?branch=main)](https://github.com/KikeCorp/kikecorp-publisher/actions/workflows/worker-tests.yml)
 
 A small Cloudflare Worker that schedules daily Cloudflare Pages rebuilds. Hugo decides which articles are eligible for publication. The Worker tracks the deployment and sends a success, failure or uncertainty email to an administrator.
 
-## Optional IndexNow integration (1.1.1)
+## Optional IndexNow integration (1.2.0)
 
 The scheduler continues to run without IndexNow. With no INDEXNOW_MODE set, the new endpoint is unavailable. The integration targets one Hugo site per D1 database, with a single XML sitemap, canonical URLs under `/posts/slug/` and PaperMod-style HTML. Keep the existing deployment cron and DB binding.
 
@@ -22,6 +22,19 @@ The admin panel lists the latest ten HTTP requests separately from per-URL event
 The JSON endpoint accepts POST /indexnow with Bearer authentication. Actions are `status`, `preview`, `auto` (one real batch), and `manual` (requires url). The reader is restricted to {"action":"status"} and receives counters plus the latest 100 events. The built-in admin interface is in French. Run `node test-lite.mjs` to exercise all suites with simulated network calls.
 
 [Protocol](https://www.indexnow.org/documentation)
+
+## Local delivery from a trusted workstation
+
+Use this optional mode instead of automatic Worker delivery. No new D1 migration for 1.1.x. Keep the existing public key, DB, diagnostics, reader and Pages scheduler. Remove the additional IndexNow cron if installed. Deploy the new Worker, add a distinct random secret `INDEXNOW_LOCAL_TOKEN` (at least 32 characters), then set `INDEXNOW_MODE=local`. Leave `DRY_RUN` unchanged. Real reservations require it to already be false. The IndexNow cron and web send buttons are disabled in local mode. Publication triggers remain independent.
+
+Use POST /indexnow over HTTPS with the local bearer token only when calling the Publisher. Never pass the bearer token to IndexNow. Supported actions:
+
+- `status` returns the mode, site, pause, active reservation deadline and history. `preview` simulates the next batch without D1 writes.
+- `reserve` optionally accepts a single published article URL as `url`. Without it, the Worker checks up to six candidates from the production sitemap and includes confirmed removals. Only changed items enter the reservation. When the result includes `reservation`, submit its exact URL list once with the public verification key. No reservation means no submission. Unchanged batches can advance the scan without an HTTP submission.
+- `report` accepts the issued `ticket`, numeric `http` (0 for unknown transport outcome) and optional raw `retryAfter`. The client is trusted to report the real outcome. D1 records only URLs and fingerprints stored in the reservation. The most recent receipt is idempotent. Do not retry the external submission after an ambiguous response.
+- A single reservation is valid for 15 minutes. A subsequent reservation detects an expired batch, records unknown delivery and schedules a delayed retry. The local client must stop after any 429. Existing cooldowns and blocked entries remain effective. Resolve outstanding receipts before changing mode. Keep a single trusted workstation and rotate the local token if necessary.
+
+The admin console shows local delivery results. The read-only dashboard snapshot continues to work. A notification accepted outside the queue is not automatically reconciled.
 
 ## Status
 
@@ -108,7 +121,7 @@ The diagnostic is read-only in both modes. A fresh dry-run installation with no 
 
 ```json
 {
-  "version": "1.1.1",
+  "version": "1.2.0",
   "status": "OK",
   "mode": "DRY_RUN",
   "local_date": "2026-12-19",

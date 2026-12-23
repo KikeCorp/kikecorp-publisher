@@ -71,3 +71,52 @@ const report=await run('status',200,url,env.INDEXNOW_READ_TOKEN);
 assert.equal(report.total,7);
 assert.equal(report.history.some(e=>'deployment' in e),false);
 assert(!JSON.stringify(report).includes(env.INDEXNOW_TOKEN));
+
+// A second client uses the same D1 queue, without an IndexNow POST from the Worker.
+db.exec('UPDATE indexnow_state SET expires=0');
+const localToken='l'.repeat(48);
+env.INDEXNOW_LOCAL_TOKEN=localToken;
+const sendsBefore=calls.length;
+async function localCall(input,expected=200,token=localToken) {
+ const response=await worker.fetch(new Request(admin,{method:'POST',
+   headers:{Authorization:'Bearer '+token},body:JSON.stringify(input)}),env);
+ const result=await response.json();
+ assert.equal(response.status,expected,JSON.stringify(result));return result;
+}
+const reserve={action:'reserve'};
+await localCall(reserve,409);
+env.INDEXNOW_MODE='local';
+await worker.scheduled(cron,env);
+await localCall(reserve,403,env.INDEXNOW_READ_TOKEN);
+await localCall(reserve,403,env.INDEXNOW_TOKEN);
+await localCall({action:'auto'},403);
+await run('manual',409);
+env.DRY_RUN='true';await localCall(reserve,409);env.DRY_RUN='false';
+await localCall({...reserve,url:'https://other.invalid/posts/test/'},400);
+await localCall({...reserve,url:base+'/posts/hidden/'},409);
+const newUrl=base+'/posts/new/';
+urls.unshift(newUrl);id='local1';
+const first=await localCall({...reserve,url:newUrl});
+assert.deepEqual(first.reservation.urls,[newUrl]);
+await localCall(reserve,409);
+const receipt={action:'report',ticket:first.reservation.ticket,http:202};
+await localCall({...receipt,ticket:'x'.repeat(36)},409);
+await localCall({...receipt,http:'200'},409);
+await localCall(receipt,403,env.INDEXNOW_READ_TOKEN);
+const confirmed=await localCall(receipt);
+assert.equal(confirmed.events[0].http,202);
+assert((await localCall(receipt)).duplicate);
+assert.equal((await localCall({...reserve,url:newUrl})).reservation,undefined);
+id='local2';html='Changed';
+const second=await localCall(reserve);
+assert.equal(second.reservation.urls.length,6);
+assert.equal((await localCall({action:'report',ticket:second.reservation.ticket,http:429,retryAfter:'1800'})).events.length,6);
+await localCall(reserve,409);
+time+=1801000;
+const third=await localCall(reserve);
+time+=901000;
+await localCall({action:'report',ticket:third.reservation.ticket,http:200},409);
+assert((await localCall(reserve)).expired);
+assert.equal(calls.length,sendsBefore);
+assert.equal((await localCall({action:'status'})).mode,'local');
+console.log('Local queue, mode isolation, DRY_RUN, duplicate, 429 and expiry OK');
