@@ -58,7 +58,7 @@ async function diagnose(x, expected, now=morning) {
     const res = await worker.fetch(req, x.env);
     assert.equal(res.status, 200);
     const data = await res.json();
-    assert.equal(data.version, '1.0.1');
+    assert.equal(data.version, '1.1.0');
     assert.equal(data.decision, expected);
     assert.equal(data.deployment_triggered, false);
     assert.deepEqual([changes(), x.posts(), x.sent.length, x.calls.length - 1], before);
@@ -118,3 +118,9 @@ await test('unrecognized external stage blocks readiness', async()=>{
   await diagnose(fixture({recent:[externalBuild('05:04:00','unexpected')]}),'WAIT_EXISTING_BUILD');
 });
 console.log(`${n} Lite tests passed`);
+
+// Keep optional feature checks in the existing CI entry point.
+globalThis.fetch=original;
+await import('./test-indexnow.mjs');
+globalThis.fetch=original;
+await import('./test-dashboard.mjs');

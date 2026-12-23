@@ -1,6 +1,11 @@
 # Changelog
 
-## 1.0.1 — Unreleased
+## 1.1.0 — Unreleased
+
+- Add optional IndexNow reporting, protected manual controls, a separate cron and an additive D1 migration.
+- Keep the publication schedule and the read-only diagnostics unchanged. IndexNow defaults to off.
+
+## 1.0.1
 
 - Expand the read-only diagnostic decisions to report unresolved attempts, production success, exhausted attempts and administrative closure. Clients matching decision strings should review the README before upgrading.
 - Run the SQLite fixtures against the shipped `schema.sql` and add ten diagnostic regression cases (36 total).
