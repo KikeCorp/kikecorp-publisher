@@ -3,7 +3,24 @@ import assert from 'node:assert/strict';
 import vm from 'node:vm';
 const page=await worker.fetch(new Request('https://worker.example/indexnow'),{INDEXNOW_SITE:'https://example.org',INDEXNOW_KEY:'example123456789',INDEXNOW_READ_TOKEN:'r'.repeat(48),INDEXNOW_MODE:'preview'});
 assert.equal(page.headers.get('Cache-Control'),'no-store');
-const script=(await page.text()).match(/<script>([\s\S]*?)<\/script>/)[1];
+// Extract the single inline script from our own fixed Worker test fixture.
+function dashboardScript(html) {
+  const lines = html.split('\n');
+  const start = [], end = [];
+  for (const [i, line] of lines.entries()) {
+    const marker = line.trim().toLowerCase();
+    if (marker === '<script>') start.push(i);
+    if (marker === '</script></html>' || marker === '</script>') end.push(i);
+  }
+  assert.equal(start.length, 1, 'Expected one dashboard script opening line');
+  assert.equal(end.length, 1, 'Expected one dashboard script closing line');
+  assert(end[0] > start[0] + 1, 'Expected a non-empty script');
+  return lines.slice(start[0] + 1, end[0]).join('\n');
+}
+const script = dashboardScript(await page.text());
+assert.equal(dashboardScript('<SCRIPT>\nexample\n</ScRiPt>'), 'example');
+assert.throws(() => dashboardScript('<script>\na\n</script>\n<SCRIPT>\nb\n</SCRIPT>'), assert.AssertionError);
+assert.throws(() => dashboardScript('<script>\na'), assert.AssertionError);
 const node=()=>({append(){},replaceChildren(){},insertRow(){return {insertCell:node}},value:'example'});
 const buttons=['#auto','#preview','#manual'].map(s=>[s,node()]);
 const nodes=Object.fromEntries(buttons);
