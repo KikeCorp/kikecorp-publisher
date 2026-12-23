@@ -1,5 +1,5 @@
-/* KikeCorp Publisher 1.1.0 Lite — rebuild Pages, let Hugo select dated posts. */
-const VERSION = '1.1.0';
+/* KikeCorp Publisher 1.1.1 Lite — rebuild Pages, let Hugo select dated posts. */
+const VERSION = '1.1.1';
 const paris = new Intl.DateTimeFormat('sv-SE', {timeZone:'Europe/Paris', year:'numeric', month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit', hourCycle:'h23'});
 const terminal = ['failed','verified','cancelled'];
 const isId = x => typeof x === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(x);
@@ -285,6 +285,49 @@ function indexNow(env) {
     return [...new Uint8Array(await crypto.subtle.digest('SHA-256',bytes))].map(n=>n.toString(16).padStart(2,'0')).join('');
   }
 
+  // Preserve a small admin-only diagnostic per request, independent of URL count.
+  function retryInfo(value, at) {
+    if (!value) return {retry:'absent', delay:0};
+    const raw = value.trim();
+    const seconds = /^\d+$/.test(raw);
+    const date = /^[A-Za-z]{3}, \d{2} [A-Za-z]{3} \d{4} \d{2}:\d{2}:\d{2} GMT$/.test(raw);
+    const delay = seconds ? Number(raw)*1000 : date ? Date.parse(raw)-at : NaN;
+    if (!Number.isSafeInteger(delay) || at+delay>8640000000000000) return {retry:'invalide',delay:0};
+    return {retry:seconds ? Number(raw)+' s' : raw, delay:Math.max(0,delay)};
+  }
+  async function responseDetail(response) {
+    const reader=response.body?.getReader();
+    if (!reader) return 'Réponse vide';
+    try {
+      const type=(response.headers.get('content-type')||'').split(';')[0].trim().toLowerCase();
+      if (type && type!=='text/plain' && type!=='application/json' && !type.endsWith('+json'))
+        return 'Format de réponse non conservé';
+      const buf=new Uint8Array(2048);
+      let offset=0;
+      while(offset<buf.length) {
+        const {done,value}=await reader.read();
+        if(done) break;
+        const chunk=value.subarray(0,buf.length-offset);
+        buf.set(chunk,offset);
+        offset+=chunk.length;
+      }
+      if(!offset) return 'Réponse vide';
+      let message=new TextDecoder().decode(buf.subarray(0,offset));
+      if(type.endsWith('json') || ['{','['].includes(message.trim()[0])) {
+        const obj=JSON.parse(message);
+        message=[obj?.error?.message,obj?.message,obj?.detail,obj?.title,obj?.error,obj?.code]
+          .find(x=>typeof x==='string')||'Réponse JSON sans message';
+      }
+      if(message.includes('<') || message.includes('>')) return 'Balisage non conservé';
+      for(const token of [IX_KEY,env.INDEXNOW_TOKEN,env.INDEXNOW_READ_TOKEN,env.DIAGNOSTIC_TOKEN,env.CF_API_TOKEN]) {
+        if(token) message=message.split(token).join('[masqué]');
+      }
+      return message.replace(/https?:\/\/\S+/gi,'[URL]').replace(/\bBearer\s+\S+/gi,'[masqué]')
+        .replace(/[a-z0-9_-]{24,}/gi,'[masqué]').replace(/\s+/g,' ').trim().slice(0,240)||'Réponse vide';
+    } catch { return 'Message indisponible'; }
+    finally { try { await reader.cancel(); } catch { /* The response may already be closed. */ } }
+  }
+
   function ixRead(row) {
     failUnless(row,'Migration D1 manquante');
     const state = JSON.parse(row.state);
@@ -366,16 +409,22 @@ function indexNow(env) {
       }
       if(batch.length) {
         failUnless(await ixDeployment(env)===deployment && Date.now()<now+120000,'Déploiement modifié ou délai dépassé');
-        let http=0, delay=0;
+        let http=0, delay=0, retry='absent', message='Aucune réponse HTTP';
+        let receivedAt=now;
         try {
           const response=await ixFetch(IX_ENDPOINT,{method:'POST',headers:{'Content-Type':'application/json; charset=utf-8'},
             body:JSON.stringify({host:new URL(SITE).hostname,key:IX_KEY,keyLocation,urlList:batch.map(x=>x.url)})});
           http=response.status;
-          await response.body?.cancel();
-          const retry=response.headers.get('Retry-After');
-          if(retry) delay=(/^\d+$/.test(retry)?Number(retry)*1000:Date.parse(retry)-now)||0;
-        } catch { /* Unknown receipt, retry with backoff. */ }
-        if(http===429 || delay>0) st.pause=now+Math.max(600000,delay);
+          receivedAt=Date.now();
+          ({delay,retry}=retryInfo(response.headers.get('Retry-After'),receivedAt));
+          if(http===200 || http===202) {
+            message='Notification reçue';
+            await response.body?.cancel();
+          } else message=await responseDetail(response);
+        } catch { /* Keep any HTTP status already received. */ }
+        if(http===429 || delay>0) st.pause=receivedAt+Math.max(600000,delay);
+        st.requests=[{ts:receivedAt,http,size:batch.length,retry,message,
+          until:st.pause>receivedAt?st.pause:null},...(st.requests||[])].slice(0,10);
         for(const {url,hash,reason} of batch) {
           if(http===200 || http===202) {
             events.push({url,reason,http,status:http===200?'reçu':'accepté, vérification en attente',attempts:(items[url].count||0)+1});
@@ -419,7 +468,7 @@ function indexNow(env) {
         return reply({mode:env.INDEXNOW_MODE==='live' && env.DRY_RUN==='false'?'live':'simulation',last:row.last_check,error:row.error,
           deployment:state.deployment,total:entries.length,received:entries.filter(([,x])=>x.hash).length,
           waiting:entries.filter(([,x])=>x.checked!==state.deployment&&!x.blocked).length,
-          blocked:entries.filter(([,x])=>x.blocked).map(([u])=>u),pause:state.pause,history});
+          blocked:entries.filter(([,x])=>x.blocked).map(([u])=>u),pause:state.pause,requests:state.requests||[],history});
       }
       if(!['preview','auto','manual'].includes(action)) return reply({error:'Action inconnue'},400);
       if(action==='manual' && (typeof url!=='string'||!url.startsWith(IX_SITE+'/posts/'))) return reply({error:'URL article requise'},400);
@@ -445,6 +494,7 @@ function indexNow(env) {
 <p id="msg" role="status"></p><main hidden>
 <section><div id="cards"></div><p id="info"></p><button id="preview">Simuler le prochain lot</button> <button id="auto">Traiter le prochain lot</button></section>
 <form id="send"><input type="url" required id="url" aria-label="URL de l’article" placeholder="https://example.org/posts/…/"><button id="manual">Signaler cette URL</button></form>
+<section><h2>10 dernières requêtes IndexNow</h2><div id="requests"></div></section>
 <section><h2>100 dernières opérations</h2><table><thead><tr><th>Heure de Paris</th><th>Article</th><th>Motif</th><th>HTTP</th><th>État</th><th>Essai</th></tr></thead><tbody></tbody></table></section></main>
 <script>
   const el=s=>document.querySelector(s),date=t=>t?new Date(t).toLocaleString('fr-FR',{timeZone:'Europe/Paris'}):'—';
@@ -463,6 +513,15 @@ function indexNow(env) {
    for(const [label,n] of [['Mode',s.mode],['URL suivies',s.total],['Déjà reçues',s.received],['À vérifier',s.waiting],['Bloquées',s.blocked.length]]){
    const d=document.createElement('div'),v=document.createElement('strong');v.textContent=n;d.append(label,v);el('#cards').append(d)}
    el('#info').textContent=['Dernier contrôle réel · '+date(s.last),'Déploiement · '+(s.deployment||'—'),s.error,s.pause>Date.now()?'Reprise à partir du '+date(s.pause):'',...s.blocked].filter(Boolean).join('\\n');
+   const log=el('#requests');
+   log.replaceChildren();
+   if(!s.requests?.length) log.textContent='Aucun détail enregistré depuis la mise à jour.';
+   for(const r of s.requests||[]){
+     const p=document.createElement('p');
+     p.textContent=[date(r.ts),r.size+' URL','HTTP '+(r.http||'—'),'Retry-After · '+r.retry,
+       r.until?'Fin de pause globale · '+date(r.until):'',r.message].filter(Boolean).join(' | ');
+     log.append(p);
+   }
    el('tbody').replaceChildren();
    for(const e of s.history){const tr=el('tbody').insertRow();for(const t of [date(e.ts),new URL(e.url).pathname,e.reason,e.http??'—',e.status,e.attempts])tr.insertCell().textContent=t;}
    el('#msg').textContent=action==='preview'?['Simulation · '+result.total+' articles au catalogue, lot de 6 maximum',...result.wouldSubmit.map(x=>x.reason+' · '+x.url),...result.events.map(x=>'Contrôle impossible · '+x.url)].join('\\n'):result?'Lot contrôlé · '+result.events.length+' événements enregistrés':'';

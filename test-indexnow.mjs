@@ -10,6 +10,7 @@ const env={INDEXNOW_SITE:'https://example.org',INDEXNOW_KEY:'example123456789',I
  batch(list){db.exec('BEGIN');try{const r=list.map(x=>x.run());db.exec('COMMIT');return r}catch(e){db.exec('ROLLBACK');throw e}}
 }};
 const base='https://example.org',url=base+'/posts/plex/',admin='https://worker.example/indexnow';
+let retryHeader="3600", bodyText="";
 let time=Date.now(),id='abc',prod=true,keyOK=true,html='V1',http=200,urls=[url],gone=false,excluded=false,calls=[],change=false;
 Date.now=()=>time;
 global.fetch=async (u,o)=>{
@@ -19,7 +20,7 @@ global.fetch=async (u,o)=>{
  if(u.endsWith('/sitemap.xml'))return new Response('<urlset>'+[...urls,base+'/tags/git/'].map(x=>'<url><loc>'+x+'</loc></url>').join('')+'</urlset>');
  if(u==='https://api.indexnow.org/indexnow'){
  const data=JSON.parse(o.body);assert.equal(data.host,'example.org');assert.equal(data.keyLocation,base+'/'+data.key+'.txt');calls.push(data.urlList);
- if(http===0)throw Error('offline');return new Response('',{status:http,headers:http===429?{'Retry-After':'3600'}:{}});
+ if(http===0)throw Error('offline');return new Response(bodyText,{status:http,headers:http===429 && retryHeader?{'Retry-After':retryHeader}:{}});
  }
  if(change)id='moved';
  if(gone && u===url)return new Response('',{status:404});
@@ -43,12 +44,26 @@ await worker.scheduled(cron,env);assert.deepEqual(calls,[[url]]);
 await run();id='new';await run();assert.equal(calls.length,1);
 id='edit';html='V2';http=202;assert.equal((await run()).events[0].http,202);
 assert.equal((await run('status')).history[0].reason,'modification');
-http=429;await run('manual');await run('auto');await run('manual',409);time+=3601000;http=200;await run();assert.equal(calls.length,4);
+http=429;bodyText=JSON.stringify({message:'Too many requests '+env.INDEXNOW_KEY});await run('manual');
+const detail=(await run('status')).requests[0];
+assert.equal(detail.retry,'3600 s');assert.equal(detail.size,1);assert.equal(detail.until,time+3600000);
+assert.equal(detail.message,'Too many requests [masqué]');
+assert.equal((await run('status',200,url,env.INDEXNOW_READ_TOKEN)).requests,undefined);
+bodyText='';await run('auto');await run('manual',409);time+=3601000;http=200;await run();assert.equal(calls.length,4);
 http=403;await run('manual');assert.deepEqual((await run('status')).blocked,[url]);time+=620000;http=200;await run('manual');
 http=0;await run('manual');time+=620000;http=200;assert.equal((await run()).events[0].attempts,2);
 excluded=true;id='excluded';const count=calls.length;await run();assert.equal(calls.length,count);excluded=false;time+=620000;
 urls=Array.from({length:7},(_,i)=>base+'/posts/test-'+i+'/');id='more';await run();assert.equal(calls.at(-1).length,6);
 assert.equal((await run()).events.find(e=>e.url===url).reason,'verification');gone=true;time+=1220000;assert.equal((await run()).events[0].reason,'suppression');
+http=429;retryHeader=null;bodyText='<html>secret</html>';await run('manual',200,urls[0]);
+const fallback=(await run('status')).requests[0];
+assert.equal(fallback.until,time+600000);assert.equal(fallback.retry,'absent');assert(!fallback.message.includes('secret'));
+time+=601000;
+retryHeader=new Date(time+3600000).toUTCString();bodyText='Slow down';await run('manual',200,urls[1]);
+const dated=(await run('status')).requests;
+assert.equal(dated[0].until,Date.parse(retryHeader));assert.equal(dated[0].message,'Slow down');
+assert.equal(dated.length,10);
+time+=3601000;
 db.exec('UPDATE indexnow_state SET expires=9999999999999');await run('auto',409);
 assert.equal((await run('status')).total,7);
 console.log('IndexNow · simulation, sécurité, déploiement, reprise, notifications, suppression et concurrence OK');

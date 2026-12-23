@@ -33,7 +33,7 @@ const context=vm.createContext({URL,
  fetch:async(path,options)=>{
    assert.equal(path,'/indexnow');assert.equal(options.headers.Authorization,'Bearer example');
    actions.push(JSON.parse(options.body).action);
-   return {ok:true,json:async()=>({mode,total:2,blocked:[],history:[{url:'https://example.org/posts/test/'}],events:[],wouldSubmit:[{url:'plex',reason:'test'}]})};
+   return {ok:true,json:async()=>({mode,requests:[{http:429,size:1,retry:'absent',message:'Slow down'}],total:2,blocked:[],history:[{url:'https://example.org/posts/test/'}],events:[],wouldSubmit:[{url:'plex',reason:'test'}]})};
  }
 });
 vm.runInContext(script,context);
