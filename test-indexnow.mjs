@@ -10,6 +10,7 @@ const env={INDEXNOW_SITE:'https://example.org',INDEXNOW_KEY:'example123456789',I
  batch(list){db.exec('BEGIN');try{const r=list.map(x=>x.run());db.exec('COMMIT');return r}catch(e){db.exec('ROLLBACK');throw e}}
 }};
 const base='https://example.org',url=base+'/posts/plex/',admin='https://worker.example/indexnow';
+let related='',pageTitle='Plex',description='';
 let retryHeader="3600", bodyText="";
 let time=Date.now(),id='abc',prod=true,keyOK=true,html='V1',http=200,urls=[url],gone=false,excluded=false,calls=[],change=false;
 Date.now=()=>time;
@@ -24,7 +25,7 @@ global.fetch=async (u,o)=>{
  }
  if(change)id='moved';
  if(gone && u===url)return new Response('',{status:404});
- return new Response('<head><title>Plex</title><link rel=canonical href="'+u+'"></head><article><div class=post-content>'+html+'</div><footer>random</footer></article>',{headers:{'Content-Type':'text/html','X-Robots-Tag':excluded?'noindex':'all'}});
+ return new Response('<head><title>'+pageTitle+'</title>'+description+'<link rel=canonical href="'+u+'"></head><article><div class=post-content>'+html+'</div>'+related+'<footer>random</footer></article>',{headers:{'Content-Type':'text/html','X-Robots-Tag':excluded?'noindex':'all'}});
 };
 async function run(action='auto',status=200,target=url,token=env.INDEXNOW_TOKEN){
  const r=await worker.fetch(new Request(admin,{method:'POST',headers:{Authorization:'Bearer '+token},body:JSON.stringify({action,url:target})}),env);
@@ -120,3 +121,55 @@ assert((await localCall(reserve)).expired);
 assert.equal(calls.length,sendsBefore);
 assert.equal((await localCall({action:'status'})).mode,'local');
 console.log('Local queue, mode isolation, DRY_RUN, duplicate, 429 and expiry OK');
+
+// Reproduce 1.2.0 receipts on the same deployment, including the recommendation.
+const readState=()=>JSON.parse(db.prepare('SELECT state FROM indexnow_state WHERE id=1').get().state);
+const seed=state=>db.prepare('UPDATE indexnow_state SET state=? WHERE id=1').run(JSON.stringify(state));
+gone=false;excluded=false;urls=[url];id='migration';html='<div>Text</div><aside>Editorial</aside>';
+related='  <aside class="kc-related" aria-label="More">A</aside>';
+const oldBytes=new TextEncoder().encode(JSON.stringify(['<title>Plex</title>','',html+'</div>'+related]));
+const oldHash=Buffer.from(await crypto.subtle.digest('SHA-256',oldBytes)).toString('hex');
+const original={deployment:id,items:{[url]:{hash:oldHash,checked:id}}};
+seed(original);
+assert.deepEqual((await run('preview')).wouldSubmit,[]);
+assert.equal(readState().items[url].hash,oldHash);
+const migration=await localCall(reserve);
+assert.equal(migration.checked,1);
+assert.equal(migration.remaining,0);
+assert.equal(migration.reservation,undefined);
+assert.deepEqual(migration.events,[]);
+const migrated=readState();
+assert.match(migrated.items[url].hash,/^v2:[a-f0-9]{64}$/);
+assert.equal((await localCall(reserve)).checked,0);
+for(const block of ['<aside class=kc-related>B</aside>','','<aside class="kc-related">C</aside>']) {
+  id+='a';related=block;
+  const result=await localCall(reserve);
+  assert.equal(result.checked,1);
+  assert.equal(result.reservation,undefined);
+  assert.equal(result.remaining,0);
+}
+const before=html;
+for(const field of ['title','description','body','legacyEdit']) {
+  seed(field==='legacyEdit'?original:migrated);
+  pageTitle=field==='title'?'New':'Plex';
+  description=field==='description'?'<meta name="description" content="new">':'';
+  html=before+(['body','legacyEdit'].includes(field)?' revised':'');
+  const result=await localCall(reserve);
+  assert.deepEqual(result.reservation.urls,[url]);
+  const saved=await localCall({action:'report',ticket:result.reservation.ticket,http:200});
+  assert.equal(saved.events[0].reason,'modification');
+}
+assert.equal(calls.length,sendsBefore);
+console.log('1.2.1 migration, preview isolation, recommendations and real edits OK');
+id='bulk';html=before;related='  <aside class="kc-related" aria-label="More">A</aside>';
+urls=Array.from({length:37},(_,i)=>base+'/posts/article-'+i+'/');
+seed({deployment:id,items:Object.fromEntries(urls.map(u=>[u,{hash:oldHash,checked:id}]))});
+for(const remaining of [31,25,19,13,7,1,0]) {
+  const result=await localCall(reserve);
+  assert.equal(result.remaining,remaining);
+  assert.equal(result.reservation,undefined);
+  assert.deepEqual(result.events,[]);
+}
+assert.equal(Object.values(readState().items).filter(x=>x.hash.startsWith('v2:')).length,37);
+assert.equal(calls.length,sendsBefore);
+console.log('37 legacy receipts migrated in seven batches without delivery');

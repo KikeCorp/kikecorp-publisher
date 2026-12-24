@@ -1,6 +1,11 @@
 # Changelog
 
-## 1.2.0 — Unreleased
+## 1.2.1 — Unreleased
+
+- Exclude the KikeCorp related-posts panel from IndexNow comparisons while keeping the title, description and article body.
+- Upgrade matching 1.2.0 fingerprints in existing D1 batches without resubmitting unchanged articles. No schema change.
+
+## 1.2.0
 
 - Add opt-in local delivery with a dedicated token, exclusive reservations and idempotent D1 receipts.
 - Keep scheduled builds, existing live/preview modes and dashboard history compatible.

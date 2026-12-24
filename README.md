@@ -1,12 +1,19 @@
 # KikeCorp Publisher — Lite
 
-[![Version](https://img.shields.io/badge/version-1.2.0-blue)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-1.2.1-blue)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Worker tests](https://github.com/KikeCorp/kikecorp-publisher/actions/workflows/worker-tests.yml/badge.svg?branch=main)](https://github.com/KikeCorp/kikecorp-publisher/actions/workflows/worker-tests.yml)
 
 A small Cloudflare Worker that schedules daily Cloudflare Pages rebuilds. Hugo decides which articles are eligible for publication. The Worker tracks the deployment and sends a success, failure or uncertainty email to an administrator.
 
-## Optional IndexNow integration (1.2.0)
+## Optional IndexNow integration (1.2.1)
+
+### Updating from 1.2.0
+
+Keep the existing D1 tables, settings and local client. Finish pending receipts first. Deploy the Worker and run a regular sync before publishing again. The first sync checks old fingerprints in batches of six even if the Pages deployment has not changed. Preview never writes a migration. The waiting count can temporarily include previously accepted articles.
+
+The Worker compares each page with the stored 1.2.0 fingerprint using the original algorithm. An exact match upgrades the record without sending a notification. If the rendered page has already changed, the old digest cannot distinguish a recommendation change from a real edit. The Worker then submits that page once under the normal receipt and retry rules. Subsequent comparisons ignore the KikeCorp `aside.kc-related` block following the article body. Keep that reserved class for recommendations only.
+
 
 The scheduler continues to run without IndexNow. With no INDEXNOW_MODE set, the new endpoint is unavailable. The integration targets one Hugo site per D1 database, with a single XML sitemap, canonical URLs under `/posts/slug/` and PaperMod-style HTML. Keep the existing deployment cron and DB binding.
 
@@ -121,7 +128,7 @@ The diagnostic is read-only in both modes. A fresh dry-run installation with no 
 
 ```json
 {
-  "version": "1.2.0",
+  "version": "1.2.1",
   "status": "OK",
   "mode": "DRY_RUN",
   "local_date": "2026-12-19",
