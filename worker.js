@@ -1,5 +1,5 @@
-/* KikeCorp Publisher 1.2.2 Lite — rebuild Pages, let Hugo select dated posts. */
-const VERSION = '1.2.2';
+/* KikeCorp Publisher 1.3.0 Lite — rebuild Pages, let Hugo select dated posts. */
+const VERSION = '1.3.0';
 const paris = new Intl.DateTimeFormat('sv-SE', {timeZone:'Europe/Paris', year:'numeric', month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit', hourCycle:'h23'});
 const terminal = ['failed','verified','cancelled'];
 const isId = x => typeof x === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(x);
@@ -252,6 +252,24 @@ function indexNow(env) {
     return d.id;
   }
 
+  const useHugo=env.INDEXNOW_SOURCE==='hugo';
+  async function ixManifest(urls) {
+    const response=await ixFetch(SITE+'/indexnow.json',{cache:'no-store'});
+    failUnless(response.status===200,'Manifeste Hugo HTTP '+response.status);
+    const raw=await response.text();
+    failUnless(raw.length<=2000000,'Manifeste Hugo trop volumineux');
+    let doc;
+    try {doc=JSON.parse(raw);} catch {throw Error('Manifeste Hugo JSON invalide');}
+    failUnless(doc?.version===3 && Array.isArray(doc.posts) && doc.posts.length===urls.length,'Manifeste Hugo incompatible avec le sitemap');
+    const allowed=new Set(urls), hashes=new Map();
+    for(const entry of doc.posts) {
+      failUnless(allowed.delete(entry?.url) && typeof entry.hash==='string' && /^[a-f0-9]{64}$/.test(entry.hash),
+        'Manifeste Hugo invalide ou incompatible avec le sitemap');
+      hashes.set(entry.url,'v3:'+entry.hash);
+    }
+    failUnless(!allowed.size,'Manifeste Hugo incomplet');
+    return hashes;
+  }
   async function ixSource() {
     const keyLocation = IX_SITE+'/'+IX_KEY+'.txt';
     const key = await ixFetch(keyLocation);
@@ -260,10 +278,11 @@ function indexNow(env) {
     failUnless(map.status===200,'Sitemap HTTP '+map.status);
     const urls = [...parseSitemap(await map.text())].filter(u=>u.startsWith(SITE+'/posts/') && /^\/posts\/[^/?#]+\/$/.test(u.slice(SITE.length)));
     failUnless(urls.length>0 && urls.length<=2000,'Volume du sitemap inattendu');
-    return {keyLocation,urls};
+    return {keyLocation,urls,hashes:useHugo?await ixManifest(urls):null};
   }
 
-  async function ixCheck(url, present, previous) {
+  async function ixCheck(url, present, previous, digest) {
+    if(digest && previous===digest) return {hash:digest,same:true};
     const res = await ixFetch(articleURL(url));
     if (!present) {
       await res.body?.cancel();
@@ -274,6 +293,8 @@ function indexNow(env) {
     const html = await res.text();
     failUnless(canonicalMatches(html,url) && !/\b(noindex|none)\b/i.test(res.headers.get('x-robots-tag')||'') &&
       !/<meta\b(?=[^>]*\bname=["']?(?:robots|bingbot)\b)[^>]*\b(?:noindex|none)\b/i.test(html),'Page exclue');
+    // New or already migrated pages only require live availability and canonical checks.
+    if(digest && (!previous || previous.startsWith('v3:'))) return {hash:digest,same:false};
     // Exclude dynamic navigation, footer and related article links.
     const body = html.match(/<div\b[^>]*\bclass=["']?post-content\b[^>]*>([\s\S]*?)(?=<footer\b|<\/article>)/i);
     const head = html.split(/<\/head>/i,1)[0];
@@ -293,7 +314,7 @@ function indexNow(env) {
     const hash='v2:'+await fingerprint(editorial);
     // Only migrate a confirmed old snapshot if the original bytes still match.
     const same=previous===hash || (legacyHash(previous) && previous===await fingerprint(content));
-    return {hash,same};
+    return {hash:digest || hash,same};
   }
 
   // Preserve a small admin-only diagnostic per request, independent of URL count.
@@ -346,7 +367,7 @@ function indexNow(env) {
     state.items ||= {};
     // Revisit old receipts even on the current deployment, using normal batch limits.
     for(const entry of Object.values(state.items)) {
-      if(legacyHash(entry.hash)) delete entry.checked;
+      if(legacyHash(entry.hash) || (useHugo && entry.hash?.startsWith('v2:'))) delete entry.checked;
     }
     return state;
   }
@@ -367,6 +388,11 @@ function indexNow(env) {
       const st=ixRead(row), items=st.items;
       failUnless(!st.site || st.site===SITE,'Configuration Pages modifiée, utiliser une base dédiée');
       st.site=SITE;
+      if(!reporting) {
+        failUnless(!env.INDEXNOW_SOURCE || ['html','hugo'].includes(env.INDEXNOW_SOURCE),'Manifeste Hugo source inconnue');
+        failUnless(useHugo || !Object.values(items).some(x=>x.hash?.startsWith('v3:')),
+          'Manifeste Hugo requis pour les empreintes v3');
+      }
       // Receipts describe the exact reserved deployment, even after a new Git push.
       const deployment=reporting ? st.deployment : await ixDeployment(env);
       if(action==='reserve' && receipt.expectedDeployment!==undefined) {
@@ -435,7 +461,7 @@ function indexNow(env) {
       if(local && st.pause>now) throw Error('Délai de reprise en cours');
       if(live && st.pause>now) return await save();
       if(action==='auto' && !changed && !Object.values(items).some(x=>x.checked!==deployment && !x.blocked && !(x.next>now))) return await save();
-      const {urls,keyLocation}=await ixSource();
+      const {urls,keyLocation,hashes}=await ixSource();
       const present=new Set(urls);
       result.total=urls.length;
       if(target) failUnless(present.has(target) || (!local && items[target]?.hash),'URL hors catalogue');
@@ -461,7 +487,7 @@ function indexNow(env) {
         const x=items[url];
         if(!present.has(url) && !x.hash) {delete items[url];continue;}
         let hash,same;
-        try {({hash,same}=await ixCheck(url,present.has(url),x.hash));}
+        try {({hash,same}=await ixCheck(url,present.has(url),x.hash,hashes?.get(url)));}
         catch {fail(url,'verification',null);continue;}
         if(same && (!target || local) && !x.force) {items[url]={hash,checked:deployment};continue;}
         const reason=hash==='deleted'?'suppression':target?'manuel':x.hash?'modification':'nouveau';
@@ -471,8 +497,10 @@ function indexNow(env) {
         result.wouldSubmit=batch.map(({url,reason})=>({url,reason}));
         return await save();
       }
-      if(batch.length) {
+      if(batch.length || (useHugo && selected.length)) {
         failUnless(await ixDeployment(env)===deployment && Date.now()<now+120000,'Déploiement modifié ou délai dépassé');
+      }
+      if(batch.length) {
         if(local) {
           if(receipt.expectedDeployment!==undefined) {
             failUnless(!batch.some(x=>receipt.sent.includes(x.url)),
@@ -507,7 +535,7 @@ function indexNow(env) {
     }
   }
   function ixError(err) {
-    return /^(Ticket |Reçu invalide|Lot local |Article bloqué|Lecture Pages HTTP|Production non|Clé publique|Sitemap HTTP|Volume du|Déploiement modifié|Traitement en|Délai de|URL hors|Envoi désactivé|Migration D1|Configuration Pages)/.test(err.message)?err.message:'Échec du contrôle IndexNow, vérifier D1, réseau et configuration';
+    return /^(Manifeste Hugo |Ticket |Reçu invalide|Lot local |Article bloqué|Lecture Pages HTTP|Production non|Clé publique|Sitemap HTTP|Volume du|Déploiement modifié|Traitement en|Délai de|URL hors|Envoi désactivé|Migration D1|Configuration Pages)/.test(err.message)?err.message:'Échec du contrôle IndexNow, vérifier D1, réseau et configuration';
   }
   async function ixHandle(request,env) {
     const page=()=>new Response(ixPage(),{headers:{'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-store',

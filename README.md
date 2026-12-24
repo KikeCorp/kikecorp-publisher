@@ -1,12 +1,22 @@
 # KikeCorp Publisher — Lite
 
-[![Version](https://img.shields.io/badge/version-1.2.2-blue)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-1.3.0-blue)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Worker tests](https://github.com/KikeCorp/kikecorp-publisher/actions/workflows/worker-tests.yml/badge.svg?branch=main)](https://github.com/KikeCorp/kikecorp-publisher/actions/workflows/worker-tests.yml)
 
 A small Cloudflare Worker that schedules daily Cloudflare Pages rebuilds. Hugo decides which articles are eligible for publication. The Worker tracks the deployment and sends a success, failure or uncertainty email to an administrator.
 
-## Optional IndexNow integration (1.2.2)
+## Optional IndexNow integration (1.3.0)
+
+### Editorial fingerprints from Hugo
+
+Deploy the Hugo site first. Check that `/indexnow.json` returns JSON with numeric version 3 and a `posts` array. Each entry contains an absolute canonical article URL in `url` and 64 lowercase hexadecimal characters in `hash`. The URLs must match the article subset of the sitemap exactly. Missing, duplicate or invalid entries abort the run. Generate hashes from article source and metadata before CDN transformations. Keep the manifest and sitemap fresh on the CDN.
+
+Finish pending local receipts. Deploy this module, keep the same D1 binding, credentials, delivery mode and schedule. Set the Worker text variable `INDEXNOW_SOURCE=hugo`. The default remains HTML for existing installations. Once v3 records exist, this version refuses a downgrade to HTML. Keep the Hugo output enabled.
+
+Preview reads the next batch without saving. Run a normal sync to upgrade existing fingerprints. An unchanged 1.2.x HTML fingerprint converts silently. A page already different at migration time can cause one precautionary notification. Only an accepted receipt advances a changed fingerprint. No SQL migration is required.
+
+After migration, unchanged editorial hashes skip HTML requests. New or changed articles still require successful live HTML, canonical and robots checks. Deletions require HTTP 404 or 410. Changes limited to rendered shortcodes, images, templates or CDN output may need a separate editorial update. The manifest contains no article text.
 
 ### Local synchronization guards in 1.2.2
 
@@ -132,7 +142,7 @@ The diagnostic is read-only in both modes. A fresh dry-run installation with no 
 
 ```json
 {
-  "version": "1.2.2",
+  "version": "1.3.0",
   "status": "OK",
   "mode": "DRY_RUN",
   "local_date": "2026-12-19",
