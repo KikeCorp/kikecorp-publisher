@@ -1,5 +1,5 @@
-/* KikeCorp Publisher 1.2.1 Lite — rebuild Pages, let Hugo select dated posts. */
-const VERSION = '1.2.1';
+/* KikeCorp Publisher 1.2.2 Lite — rebuild Pages, let Hugo select dated posts. */
+const VERSION = '1.2.2';
 const paris = new Intl.DateTimeFormat('sv-SE', {timeZone:'Europe/Paris', year:'numeric', month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit', hourCycle:'h23'});
 const terminal = ['failed','verified','cancelled'];
 const isId = x => typeof x === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(x);
@@ -369,6 +369,12 @@ function indexNow(env) {
       st.site=SITE;
       // Receipts describe the exact reserved deployment, even after a new Git push.
       const deployment=reporting ? st.deployment : await ixDeployment(env);
+      if(action==='reserve' && receipt.expectedDeployment!==undefined) {
+        failUnless(receipt.expectedDeployment===deployment && st.deployment===deployment,
+          'Déploiement modifié pendant la synchronisation, arrêt avant envoi');
+        failUnless(Array.isArray(receipt.sent) && receipt.sent.length<=120 && receipt.sent.every(u=>typeof u==='string'),
+          'Lot local invalide');
+      }
       if(live && st.pause>now && target) throw Error('Délai de reprise en cours');
       const changed=deployment!==st.deployment;
       const events=[];
@@ -468,6 +474,10 @@ function indexNow(env) {
       if(batch.length) {
         failUnless(await ixDeployment(env)===deployment && Date.now()<now+120000,'Déploiement modifié ou délai dépassé');
         if(local) {
+          if(receipt.expectedDeployment!==undefined) {
+            failUnless(!batch.some(x=>receipt.sent.includes(x.url)),
+              'Lot local déjà transmis durant cette synchronisation, arrêt avant envoi');
+          }
           const ticket=crypto.randomUUID();
           const expires=Date.now()+15*60*1000;
           st.pending={ticket,expires,batch};

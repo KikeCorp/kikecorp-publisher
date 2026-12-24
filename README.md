@@ -1,12 +1,16 @@
 # KikeCorp Publisher — Lite
 
-[![Version](https://img.shields.io/badge/version-1.2.1-blue)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-1.2.2-blue)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Worker tests](https://github.com/KikeCorp/kikecorp-publisher/actions/workflows/worker-tests.yml/badge.svg?branch=main)](https://github.com/KikeCorp/kikecorp-publisher/actions/workflows/worker-tests.yml)
 
 A small Cloudflare Worker that schedules daily Cloudflare Pages rebuilds. Hugo decides which articles are eligible for publication. The Worker tracks the deployment and sends a success, failure or uncertainty email to an administrator.
 
-## Optional IndexNow integration (1.2.1)
+## Optional IndexNow integration (1.2.2)
+
+### Local synchronization guards in 1.2.2
+
+Update both the Worker and the Windows client. After the first batch, the client sends the original `expectedDeployment` and the list of URLs already accepted in that run (`sent`, up to 120 entries) with each reserve request. A changed deployment or repeated candidate stops the run before a new reservation. Older clients omit these optional fields. No database or fingerprint migration from 1.2.1 is needed.
 
 ### Updating from 1.2.0
 
@@ -128,7 +132,7 @@ The diagnostic is read-only in both modes. A fresh dry-run installation with no 
 
 ```json
 {
-  "version": "1.2.1",
+  "version": "1.2.2",
   "status": "OK",
   "mode": "DRY_RUN",
   "local_date": "2026-12-19",
