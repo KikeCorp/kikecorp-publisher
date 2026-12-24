@@ -1,5 +1,5 @@
-/* KikeCorp Publisher 1.2.0 Lite — rebuild Pages, let Hugo select dated posts. */
-const VERSION = '1.2.0';
+/* KikeCorp Publisher 1.2.1 Lite — rebuild Pages, let Hugo select dated posts. */
+const VERSION = '1.2.1';
 const paris = new Intl.DateTimeFormat('sv-SE', {timeZone:'Europe/Paris', year:'numeric', month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit', hourCycle:'h23'});
 const terminal = ['failed','verified','cancelled'];
 const isId = x => typeof x === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(x);
@@ -263,12 +263,12 @@ function indexNow(env) {
     return {keyLocation,urls};
   }
 
-  async function ixCheck(url, present) {
+  async function ixCheck(url, present, previous) {
     const res = await ixFetch(articleURL(url));
     if (!present) {
       await res.body?.cancel();
       failUnless([404,410].includes(res.status),'Suppression non confirmée');
-      return 'deleted';
+      return {hash:'deleted',same:previous==='deleted'};
     }
     failUnless(res.status===200 && /text\/html/i.test(res.headers.get('content-type')||''),'Page indisponible');
     const html = await res.text();
@@ -281,8 +281,19 @@ function indexNow(env) {
     const desc = head.match(/<meta\b[^>]*name=["']?description\b[^>]*>/i)?.[0]||'';
     const content = body?.[1] || html.match(/<article\b[^>]*>[\s\S]*?<\/article>/i)?.[0];
     failUnless(title && content,'Structure article inconnue');
-    const bytes = new TextEncoder().encode(JSON.stringify([title,desc,content]));
-    return [...new Uint8Array(await crypto.subtle.digest('SHA-256',bytes))].map(n=>n.toString(16).padStart(2,'0')).join('');
+    // KikeCorp renders the related aside after post-content but before post-footer.
+    // Keep editorial asides and nested markup. Ignore spacing before the optional block.
+    const related = /<aside\s+class=(?:"kc-related"|'kc-related'|kc-related(?=[\s>]))/i;
+    const editorial = content.split(related,1)[0].trimEnd();
+    failUnless(editorial,'Structure article inconnue');
+    async function fingerprint(fragment) {
+      const bytes = new TextEncoder().encode(JSON.stringify([title,desc,fragment]));
+      return [...new Uint8Array(await crypto.subtle.digest('SHA-256',bytes))].map(n=>n.toString(16).padStart(2,'0')).join('');
+    }
+    const hash='v2:'+await fingerprint(editorial);
+    // Only migrate a confirmed old snapshot if the original bytes still match.
+    const same=previous===hash || (legacyHash(previous) && previous===await fingerprint(content));
+    return {hash,same};
   }
 
   // Preserve a small admin-only diagnostic per request, independent of URL count.
@@ -328,10 +339,15 @@ function indexNow(env) {
     finally { try { await reader.cancel(); } catch { /* The response may already be closed. */ } }
   }
 
+  function legacyHash(value) { return typeof value==='string' && /^[a-f0-9]{64}$/.test(value); }
   function ixRead(row) {
     failUnless(row,'Migration D1 manquante');
     const state = JSON.parse(row.state);
     state.items ||= {};
+    // Revisit old receipts even on the current deployment, using normal batch limits.
+    for(const entry of Object.values(state.items)) {
+      if(legacyHash(entry.hash)) delete entry.checked;
+    }
     return state;
   }
   async function ixRun(env, action='auto', target='', receipt={}) {
@@ -438,10 +454,10 @@ function indexNow(env) {
       for(const url of selected) {
         const x=items[url];
         if(!present.has(url) && !x.hash) {delete items[url];continue;}
-        let hash;
-        try {hash=await ixCheck(url,present.has(url));}
+        let hash,same;
+        try {({hash,same}=await ixCheck(url,present.has(url),x.hash));}
         catch {fail(url,'verification',null);continue;}
-        if(hash===x.hash && (!target || local) && !x.force) {items[url]={hash,checked:deployment};continue;}
+        if(same && (!target || local) && !x.force) {items[url]={hash,checked:deployment};continue;}
         const reason=hash==='deleted'?'suppression':target?'manuel':x.hash?'modification':'nouveau';
         batch.push({url,hash,reason});
       }
