@@ -173,3 +173,28 @@ for(const remaining of [31,25,19,13,7,1,0]) {
 assert.equal(Object.values(readState().items).filter(x=>x.hash.startsWith('v2:')).length,37);
 assert.equal(calls.length,sendsBefore);
 console.log('37 legacy receipts migrated in seven batches without delivery');
+
+// A multi-batch sync must never roll over to a different deployment.
+urls=[url];id='stable';seed({items:{}});
+const started=await localCall(reserve);
+await localCall({action:'report',ticket:started.reservation.ticket,http:200});
+const continuation={...reserve,expectedDeployment:started.deployment,sent:[url]};
+id='other';
+await localCall(continuation,409);
+assert.equal(readState().deployment,'stable');
+assert.equal(readState().pending,undefined);
+// Even a stale checked flag and different HTML must not reserve the URL twice.
+id='stable';
+const stale=readState();
+delete stale.items[url].checked;
+seed(stale);
+html='changed unexpectedly';
+await localCall(continuation,409);
+assert.equal(readState().pending,undefined);
+await localCall({...continuation,sent:'bad'},409);
+const nextRun=await localCall(reserve);
+assert.deepEqual(nextRun.reservation.urls,[url]);
+await localCall({action:'report',ticket:nextRun.reservation.ticket,http:200});
+urls.push(newUrl);
+assert.deepEqual((await localCall(continuation)).reservation.urls,[newUrl]);
+console.log('Pinned deployment, duplicate rejection and fresh run OK');

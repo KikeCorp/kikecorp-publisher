@@ -1,6 +1,10 @@
 # Changelog
 
-## 1.2.1 — Unreleased
+## 1.2.2 — Unreleased
+
+- Reject a local continuation on another Pages deployment or an already submitted URL before issuing a ticket. Requires the updated local client for these safeguards.
+
+## 1.2.1
 
 - Exclude the KikeCorp related-posts panel from IndexNow comparisons while keeping the title, description and article body.
 - Upgrade matching 1.2.0 fingerprints in existing D1 batches without resubmitting unchanged articles. No schema change.
