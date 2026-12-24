@@ -14,17 +14,20 @@ let related='',pageTitle='Plex',description='';
 let retryHeader="3600", bodyText="";
 let time=Date.now(),id='abc',prod=true,keyOK=true,html='V1',http=200,urls=[url],gone=false,excluded=false,calls=[],change=false;
 Date.now=()=>time;
+let manifest, reads=0, missing=url;
 global.fetch=async (u,o)=>{
  if(u.startsWith('https://api.cloudflare.com/'))return Response.json({success:true,result:{canonical_deployment:{environment:prod?'production':'preview',latest_stage:{name:'deploy',status:'success'},id}}});
  assert(!o.headers?.Authorization);
+ if(u.endsWith('/indexnow.json'))return manifest ? Response.json(manifest) : new Response('',{status:404});
  if(u.endsWith('.txt'))return new Response(keyOK?u.split('/').pop().slice(0,-4):'incorrect');
  if(u.endsWith('/sitemap.xml'))return new Response('<urlset>'+[...urls,base+'/tags/git/'].map(x=>'<url><loc>'+x+'</loc></url>').join('')+'</urlset>');
  if(u==='https://api.indexnow.org/indexnow'){
  const data=JSON.parse(o.body);assert.equal(data.host,'example.org');assert.equal(data.keyLocation,base+'/'+data.key+'.txt');calls.push(data.urlList);
  if(http===0)throw Error('offline');return new Response(bodyText,{status:http,headers:http===429 && retryHeader?{'Retry-After':retryHeader}:{}});
  }
+ reads++;
  if(change)id='moved';
- if(gone && u===url)return new Response('',{status:404});
+ if(gone && u===missing)return new Response('',{status:404});
  return new Response('<head><title>'+pageTitle+'</title>'+description+'<link rel=canonical href="'+u+'"></head><article><div class=post-content>'+html+'</div>'+related+'<footer>random</footer></article>',{headers:{'Content-Type':'text/html','X-Robots-Tag':excluded?'noindex':'all'}});
 };
 async function run(action='auto',status=200,target=url,token=env.INDEXNOW_TOKEN){
@@ -172,6 +175,7 @@ for(const remaining of [31,25,19,13,7,1,0]) {
 }
 assert.equal(Object.values(readState().items).filter(x=>x.hash.startsWith('v2:')).length,37);
 assert.equal(calls.length,sendsBefore);
+const v2Snapshot=readState();
 console.log('37 legacy receipts migrated in seven batches without delivery');
 
 // A multi-batch sync must never roll over to a different deployment.
@@ -198,3 +202,60 @@ await localCall({action:'report',ticket:nextRun.reservation.ticket,http:200});
 urls.push(newUrl);
 assert.deepEqual((await localCall(continuation)).reservation.urls,[newUrl]);
 console.log('Pinned deployment, duplicate rejection and fresh run OK');
+
+// v3: use the real 37-entry v2 state generated above, same Pages revision.
+env.INDEXNOW_SOURCE='hugo';
+seed(v2Snapshot);urls=Object.keys(v2Snapshot.items);id=v2Snapshot.deployment;html=before;
+const posts=urls.map((url,i)=>({url,hash:i.toString(16).padStart(64,'0')}));
+for(const bad of [undefined,{}, {version:2,posts},{version:3,posts:posts.slice(1)},
+ {version:3,posts:[posts[1],...posts.slice(1)]},
+ {version:3,posts:[{url:'https://other.invalid/posts/x/',hash:posts[0].hash},...posts.slice(1)]},
+ {version:3,posts:[{url:urls[0],hash:'bad'},...posts.slice(1)]}]) {
+  manifest=bad;
+  await localCall(reserve,409);
+  assert.deepEqual(readState(),v2Snapshot);
+}
+manifest={version:3,posts};
+assert.deepEqual((await run('preview')).wouldSubmit,[]);
+assert.deepEqual(readState(),v2Snapshot);
+async function drain() {
+  for(const remaining of [31,25,19,13,7,1,0]) {
+    const lot=await localCall(reserve);
+    assert.equal(lot.remaining,remaining);
+    assert.equal(lot.reservation,undefined);
+    assert.deepEqual(lot.events,[]);
+  }
+}
+reads=0;
+await drain();
+assert.equal(reads,37);
+for(const post of posts) assert.equal(readState().items[post.url].hash,'v3:'+post.hash);
+id='new-render';html='CDN HTML variation';reads=0;
+await drain();
+assert.equal(reads,0);
+env.INDEXNOW_SOURCE='html';await localCall(reserve,409);env.INDEXNOW_SOURCE='hugo';
+id='edited';posts[2].hash='e'.repeat(64);
+const edit=await localCall(reserve);
+assert.deepEqual(edit.reservation.urls,[urls[2]]);
+assert.equal(reads,1);
+await localCall({action:'report',ticket:edit.reservation.ticket,http:200});
+assert.equal(readState().items[urls[2]].hash,'v3:'+posts[2].hash);
+id='removed';missing=urls.pop();posts.pop();gone=true;
+const deletion=await localCall({...reserve,url:urls[0]});
+assert.equal(deletion.reservation,undefined);
+let last;
+for(let i=0;i<7;i++) {last=await localCall(reserve);if(last.reservation)break;}
+assert.deepEqual(last.reservation.urls,[missing]);
+await localCall({action:'report',ticket:last.reservation.ticket,http:202});
+assert(!readState().items[missing]);
+assert.equal(calls.length,sendsBefore);
+console.log('Hugo v3: catalog validation, 37 silent upgrades, zero unchanged HTML reads, edit and deletion OK');
+seed({deployment:id,items:{[url]:{hash:migrated.items[url].hash,checked:id}}});
+urls=[url];gone=false;manifest={version:3,posts:[{url,hash:'d'.repeat(64)}]};
+excluded=true;
+assert.equal((await run('preview')).events[0].reason,'verification');
+excluded=false;
+const precaution=await localCall(reserve);
+assert.deepEqual(precaution.reservation.urls,[url]);
+await localCall({action:'report',ticket:precaution.reservation.ticket,http:200});
+assert.equal(readState().items[url].hash,'v3:'+'d'.repeat(64));

@@ -1,6 +1,11 @@
 # Changelog
 
-## 1.2.2 — Unreleased
+## 1.3.0 — Unreleased
+
+- Support opt-in Hugo editorial hashes with sitemap validation, gradual D1 migration and unchanged-page request suppression.
+- Preserve the local receipt protocol, deployment guards, live checks for changed pages and deletion checks.
+
+## 1.2.2
 
 - Reject a local continuation on another Pages deployment or an already submitted URL before issuing a ticket. Requires the updated local client for these safeguards.
 
